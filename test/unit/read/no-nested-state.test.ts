@@ -27,7 +27,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { buildFileContextLines } from "../../../src/read/file-context.js";
 import { projectWorkspaceForFile } from "../../../src/workspace/workspace-scope.js";
 import { effectiveSemanticRoot } from "../../../src/indexing/semantic-index-registry.js";
