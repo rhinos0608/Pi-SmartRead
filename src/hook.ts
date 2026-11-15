@@ -13,8 +13,8 @@
  *   - Failure non-blocking: enrichment failures append a warning, never
  *     block the original read.
  */
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@mariozechner/pi-coding-agent";
-import { createReadToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createReadToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -662,7 +662,7 @@ interface ReadBranchCtx {
   toolCallId: string;
   signal: AbortSignal | undefined;
   onUpdate: unknown;
-  ctx: ExtensionContext;
+  ctx: ExtensionToolContext;
   opts?: WrapReadToolOptions;
 }
 
@@ -758,7 +758,7 @@ export function createExtendedReadTool(opts?: WrapReadToolOptions): ToolDefiniti
       params: ReadInput,
       signal: AbortSignal | undefined,
       onUpdate: unknown,
-      ctx: ExtensionContext,
+      ctx: ExtensionToolContext,
     ) {
       const raw = params as unknown as Record<string, unknown>;
       const hasPath = raw.path !== undefined;
@@ -780,7 +780,7 @@ export function createExtendedReadTool(opts?: WrapReadToolOptions): ToolDefiniti
 function createEvidenceReadFactory(
    ctx: ExtensionContext,
    editMode?: EditMode,
-): typeof import("@mariozechner/pi-coding-agent").createReadTool {
+): typeof import("@earendil-works/pi-coding-agent").createReadTool {
    return (() => ({
       execute: (
          toolCallId: string,
@@ -798,7 +798,7 @@ function createEvidenceReadFactory(
          // per-file envelopes; only the final rendered batch is published.
          { editMode },
       ),
-  })) as unknown as typeof import("@mariozechner/pi-coding-agent").createReadTool;
+  })) as unknown as typeof import("@earendil-works/pi-coding-agent").createReadTool;
 }
 
 /**

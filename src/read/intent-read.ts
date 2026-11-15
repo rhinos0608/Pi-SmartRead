@@ -18,8 +18,8 @@ import type {
   ReadToolDetails,
   ReadToolInput,
   ToolDefinition,
-} from "@mariozechner/pi-coding-agent";
-import { createReadTool, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "@mariozechner/pi-coding-agent";
+} from "@earendil-works/pi-coding-agent";
+import { createReadTool, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "@earendil-works/pi-coding-agent";
 import { validateEmbeddingConfig } from "../config.js";
 import { type EmbedRequest, type EmbedResult, fetchEmbeddings as defaultFetchEmbeddings } from "../indexing/embedding.js";
 import { PersistentEmbeddingCache } from "../indexing/persistent-embedding-cache.js";

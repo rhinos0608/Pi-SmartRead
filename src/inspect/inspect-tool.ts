@@ -9,7 +9,7 @@
  * hierarchy, diagnostics, refactor proposals) belong to the LSP tool.
  */
 import { Type } from "@sinclair/typebox";
-import type { ExtensionContext, ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { executeInspectV4 } from "./inspect.js";
 import type {
     InspectParams,

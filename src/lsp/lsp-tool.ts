@@ -10,7 +10,7 @@
  */
 import { Type, type Static } from "@sinclair/typebox";
 import { resolve } from "node:path";
-import type { ExtensionContext, ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
   STRICT_LSP_OPERATIONS,
   validateStrictRequest,

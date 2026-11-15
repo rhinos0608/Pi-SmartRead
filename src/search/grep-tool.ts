@@ -13,7 +13,7 @@
 import { statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { Type, type Static } from "@sinclair/typebox";
-import type { ExtensionContext, ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
     PROTOCOL_SCHEMA_VERSION,
     hashSessionFilePath,

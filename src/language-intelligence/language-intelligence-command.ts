@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { detectProjectLanguages } from "../lsp/lsp-bridge.js";
 import { resolveLanguageServer } from "./language-intelligence-runtime.js";
 import { isRootTrusted, trustRoot, loadConfig, setInstallMode } from "./language-intelligence-config.js";

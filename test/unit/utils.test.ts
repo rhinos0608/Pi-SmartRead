@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_BYTES } from "@mariozechner/pi-coding-agent";
+import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   type FileCandidate,

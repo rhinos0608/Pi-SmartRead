@@ -9,7 +9,7 @@ import { Type, type Static } from "@sinclair/typebox";
 import type {
   ExtensionContext,
   ToolDefinition,
-} from "@mariozechner/pi-coding-agent";
+} from "@earendil-works/pi-coding-agent";
 import { RepoMap } from "../repomap.js";
 import { getGraphifyEnricher } from "../graph/graphify-enricher.js";
 import { resolve as pathResolve } from "node:path";

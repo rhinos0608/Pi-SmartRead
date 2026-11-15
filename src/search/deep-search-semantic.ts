@@ -3,7 +3,7 @@
 
 import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
-import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createIntentReadTool } from "../read/intent-read.js";
 import { bm25Scores } from "../scoring.js";
 import { scorePathByQuery } from "./resolver.js";
@@ -267,7 +267,7 @@ export async function runSemanticChannel(
     },
     signal,
     undefined,
-    ctx,
+    ctx as import("@earendil-works/pi-coding-agent").ExtensionToolContext,
   );
   return {
     candidates: parseSemanticCandidates(cwd, result),

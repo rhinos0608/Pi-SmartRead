@@ -4,7 +4,7 @@ import {
 	formatSize,
 	truncateHead,
 	type TruncationResult,
-} from "@mariozechner/pi-coding-agent";
+} from "@earendil-works/pi-coding-agent";
 import type { EditMode } from "@rhinos0608/pi-workspace-protocol";
 import {
 	type FileCandidate,

@@ -7,7 +7,7 @@
  * intent-read.ts remains an internal retrieval engine for non-read workflows.
  */
 import { createExtendedReadTool, type WrapReadToolOptions } from "../hook.js";
-import type { ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 export function createReadTool(opts?: WrapReadToolOptions): ToolDefinition {
   return createExtendedReadTool(opts);

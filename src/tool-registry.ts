@@ -5,7 +5,7 @@
  * and a category. The registry provides lookup by name/category and produces
  * consistent ToolDefinition arrays for both the pi extension API and the MCP server.
  */
-import type { ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { toToolDefinitions } from "./types.js";
 
 // ── Categories ─────────────────────────────────────────────────────

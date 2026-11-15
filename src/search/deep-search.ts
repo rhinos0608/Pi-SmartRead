@@ -8,7 +8,7 @@
 //   - deep-search-graph.ts: Context-graph traversal, EdgeStore queries
 //   - deep-search-lsp.ts: LSP workspace symbols, document symbols, hover type
 
-import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { relative, resolve } from "node:path";
 
 import { classifyRelevance } from "../ranking/classifiers.js";

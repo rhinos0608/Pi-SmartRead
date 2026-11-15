@@ -1,6 +1,6 @@
 import { realpathSync, statSync } from "node:fs";
 import { resolve as pathResolve } from "node:path";
-import type { ReadToolDetails, ReadToolInput } from "@mariozechner/pi-coding-agent";
+import type { ReadToolDetails, ReadToolInput } from "@earendil-works/pi-coding-agent";
 import type { EditMode, WorkspaceEvidenceEnvelope } from "@rhinos0608/pi-workspace-protocol";
 import {
 	type FileCandidate,

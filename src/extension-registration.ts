@@ -7,7 +7,7 @@
  * language-intelligence command → resolver + provider install.
  * All installs after repository intelligence are best-effort.
  */
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerSessionHooks } from "./hook.js";
 import { initHandlers } from "./read/read-many.js";
 import { ToolRegistry, ToolCategory } from "./tool-registry.js";

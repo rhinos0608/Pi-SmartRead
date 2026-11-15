@@ -9,7 +9,7 @@
  * - Preserve truncated-range clamping, zero-line rejection, canonical roots.
  * - No cross-root gate: an out-of-workspace target with valid evidence attests.
  */
-import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   computePathEvidence,
   computeStructuralOutlineEvidence,

@@ -35,7 +35,7 @@ import { buildToolRegistry } from "./mcp-registry.js";
 import { MCP_PROMPTS } from "./mcp/mcp-prompts.js";
 import { MCP_RESOURCES, resolveResource } from "./mcp/mcp-resources.js";
 import { coerceText } from "./utils.js";
-import type { ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { toExtensionContext } from "./types.js";
 import { renderSmartReadToolGuide } from "./runtime/tool-guidance.js";
 import { getSharedVonSidecarManager } from "./judge/von-sidecar.js";

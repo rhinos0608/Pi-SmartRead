@@ -11,7 +11,7 @@
  * dependencies) so channels and entry points can depend on it freely.
  */
 
-import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
   DeepSearchCandidate,
   DeepSearchDepth,

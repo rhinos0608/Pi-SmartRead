@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_BYTES } from "@mariozechner/pi-coding-agent";
+import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { PROTOCOL_SCHEMA_VERSION } from "@rhinos0608/pi-workspace-protocol";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { __test, createReadManyTool } from "../../../src/read/read-many.js";

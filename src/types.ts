@@ -2,7 +2,7 @@
  * Shared type adapter module for Pi-SmartRead.
  *
  * Provides canonical adapter functions to normalize type bridging between
- * Pi-SmartRead's internal tool representations and the @mariozechner/pi-coding-agent
+ * Pi-SmartRead's internal tool representations and the @earendil-works/pi-coding-agent
  * types (ExtensionContext, ToolDefinition).
  *
  * This module replaces scattered `as unknown as` and `as never` casts throughout
@@ -14,10 +14,11 @@
 export type {
   ExtensionAPI,
   ExtensionContext,
+  ExtensionToolContext,
   ToolDefinition,
-} from "@mariozechner/pi-coding-agent";
+} from "@earendil-works/pi-coding-agent";
 
-import type { ExtensionContext, ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 /**
  * Convert an internal tool definition to the canonical ToolDefinition type.
@@ -77,13 +78,18 @@ export function toToolDefinitions<T extends object>(tools: T[]): ToolDefinition[
  * await tool.execute(toolCallId, args, signal, undefined, ctx);
  * ```
  */
-export function createMinimalContext(cwd: string): ExtensionContext {
+export function createMinimalContext(cwd: string): ExtensionToolContext {
   // Create a minimal context object that satisfies the ExtensionContext interface
   // for use cases that only need cwd (e.g., MCP server tool execution).
   // The context object includes all required properties with safe defaults/stubs.
-  const ctx: ExtensionContext = {
+  const ctx: ExtensionToolContext = {
     // Required fields
     cwd,
+    mode: "rpc",
+    scopedModels: [],
+    isProjectTrusted: () => true,
+    tools: [],
+    executeTool: async () => { throw new Error("Nested tool execution unavailable in standalone MCP context"); },
     hasUI: false,
     ui: {
       select: async () => undefined,
@@ -107,6 +113,7 @@ export function createMinimalContext(cwd: string): ExtensionContext {
       editor: async () => undefined,
       addAutocompleteProvider: () => {},
       setEditorComponent: () => {},
+      getEditorComponent: () => undefined,
       theme: { name: "default", type: "dark" } as any,
       getAllThemes: () => [],
       getTheme: () => undefined,

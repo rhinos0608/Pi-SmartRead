@@ -24,7 +24,7 @@ import {
 import { getSemanticIndex } from "./indexing/semantic-index-registry.js";
 import { getIncrementalIndex } from "./indexing/incremental-index.js";
 import { resetLSPBridge, shutdownAllManagers } from "./lsp/lsp-bridge.js";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export interface ActivationState {
   hygieneTracker: ReturnType<typeof resetContextHygieneTracker>;

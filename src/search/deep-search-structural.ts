@@ -1,7 +1,7 @@
 // deep-search-structural.ts
 // Tree-sitter AST parsing, code structure analysis
 
-import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { handleGrep, handleCode } from "./search-tool.js";
 import {
   type RelevanceClass,

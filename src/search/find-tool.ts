@@ -9,7 +9,7 @@
 import { statSync, realpathSync } from "node:fs";
 import { dirname, parse, resolve } from "node:path";
 import { Type, type Static } from "@sinclair/typebox";
-import type { ExtensionContext, ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
     PROTOCOL_SCHEMA_VERSION,
     canonicalizeWorkspaceRoot,

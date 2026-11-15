@@ -14,7 +14,7 @@ import { createGraphMutateTool } from "./graph/graph-mutate.js";
 import { createGitNotesTools } from "./git/git-notes-tool.js";
 import { createSkillTool } from "./runtime/skill-tool.js";
 import { loadExperimentalConfig } from "./config.js";
-import type { ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { toToolDefinition, toToolDefinitions } from "./types.js";
 import { createInspectTool } from "./inspect/inspect-tool.js";
 import { createGrepTool } from "./search/grep-tool.js";

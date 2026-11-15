@@ -3,8 +3,8 @@ import type {
 	ExtensionContext,
 	ToolDefinition,
 	TruncationResult,
-} from "@mariozechner/pi-coding-agent";
-import { createReadTool } from "@mariozechner/pi-coding-agent";
+} from "@earendil-works/pi-coding-agent";
+import { createReadTool } from "@earendil-works/pi-coding-agent";
 import {
 	type FileCandidate,
 	type PackingStrategy,

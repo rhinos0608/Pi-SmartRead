@@ -1,7 +1,7 @@
 // deep-search-symbol.ts
 // Symbol resolution, caller graph, declaration finding
 
-import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { handleGrep } from "./search-tool.js";
 import { findCallers } from "../structural/callgraph.js";
 

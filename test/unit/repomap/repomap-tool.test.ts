@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createRepoTool } from "../../../src/repomap/repomap-tool.js";
-import type { ToolDefinition } from "@mariozechner/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 describe("repo_map tool (createRepoTool)", () => {
   // ── Registration ──

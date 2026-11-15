@@ -12,12 +12,12 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { createExtendedReadTool, registerSessionHooks, resetSessionState } from "../../src/hook.js";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 
 // ── Helpers ───────────────────────────────────────────────────────
 
-function makeMockContext(cwd: string): ExtensionContext {
-  return { cwd } as unknown as ExtensionContext;
+function makeMockContext(cwd: string): ExtensionToolContext {
+  return { cwd, tools: [], executeTool: async () => { throw new Error("unavailable in test"); } } as unknown as ExtensionToolContext;
 }
 
 function makeMockAPI(): {
