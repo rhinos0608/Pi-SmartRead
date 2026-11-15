@@ -54,7 +54,7 @@ function makeFakeProc(behavior: ProcBehavior): FakeProc {
   const stderr = new EventEmitter() as FakeProc["stderr"];
   stderr.destroy = vi.fn(() => stderr);
   proc.stderr = stderr;
-  proc.stdin = {
+  proc.stdin = Object.assign(new EventEmitter(), {
     write: vi.fn((data: string) => {
       const match = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (!match) return true;
@@ -79,12 +79,13 @@ function makeFakeProc(behavior: ProcBehavior): FakeProc {
     }),
     destroy: vi.fn(),
     end: vi.fn(),
-  };
+  });
   liveProcs.push(proc);
   return proc;
 }
 
-vi.mock("node:child_process", () => ({
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...await importOriginal<typeof import("node:child_process")>(),
   spawn: vi.fn(() => makeFakeProc(nextBehavior)),
   execFileSync: vi.fn(() => Buffer.from("")),
 }));

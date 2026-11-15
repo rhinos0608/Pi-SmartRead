@@ -37,7 +37,7 @@ function makeFakeProc(): FakeProc {
   const proc = new EventEmitter() as FakeProc;
   proc.stdout = new EventEmitter();
   proc.kill = vi.fn();
-  proc.stdin = {
+  proc.stdin = Object.assign(new EventEmitter(), {
     write: vi.fn((data: string) => {
       const match = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (match) {
@@ -52,11 +52,12 @@ function makeFakeProc(): FakeProc {
       }
       return true;
     }),
-  };
+  });
   return proc;
 }
 
-vi.mock("node:child_process", () => ({
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...await importOriginal<typeof import("node:child_process")>(),
   spawn: vi.fn(() => makeFakeProc()),
   execFileSync: vi.fn(() => Buffer.from("")),
 }));

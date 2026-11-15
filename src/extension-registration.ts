@@ -34,10 +34,11 @@ import { registerLanguageIntelligenceCommand } from "./language-intelligence/lan
 import { registerJudgeCommand } from "./judge/judge-command.js";
 import { getSharedVonSidecarManager } from "./judge/von-sidecar.js";
 import { resolvePiJudge } from "./judge/judge-runtime.js";
-import { createLanguageIntelligenceProvider } from "./language-intelligence/language-intelligence-provider.js";
+import { createLanguageIntelligenceProvider, noteLanguageIntelligenceSessionFromContext } from "./language-intelligence/language-intelligence-provider.js";
 import { setWorkspaceEditBus } from "./lsp/lsp-workspace-edit.js";
 import { resetDoomLoopState } from "./runtime/doom-loop.js";
 import { getSmartReadToolGuidance } from "./runtime/tool-guidance.js";
+import { logEffectiveAffordanceIdentity, recordEffectiveAffordanceIdentity, selectSurfaceVariants, type AffordanceSelectors } from "./runtime/affordances.js";
 import type { ActivationState } from "./extension-lifecycle.js";
 
 // ── Symbol resolution for read { symbol } (WP-5) ────────────────
@@ -99,6 +100,8 @@ async function resolveSymbolForReadTool(
 
 // ── Ordered registration steps ───────────────────────────────────────
 
+let piAffordanceSelectors: AffordanceSelectors | undefined;
+
 export function initInternalUrlHandlers(): void {
   initHandlers();
 }
@@ -121,8 +124,10 @@ export function registerSessionHooksWithDoomReset(pi: ExtensionAPI, state: Activ
 export function registerInspectTool(state: ActivationState): void {
   // Unconditionally replace the eager MCP fallback with a Pi-runtime
   // definition wired to the dirty-aware freshGraphGetter.
-  const inspectDef = buildInspectTool(() => null, state.freshGraphGetter, getSharedLspInspectionProvider());
-  const guidance = getSmartReadToolGuidance("inspect");
+  const selectors = state.affordanceSelectors;
+  piAffordanceSelectors = selectors;
+  const inspectDef = buildInspectTool(() => null, state.freshGraphGetter, getSharedLspInspectionProvider(), selectors.inspect.enabled);
+  const guidance = getSmartReadToolGuidance("inspect", selectors.general.enabled, selectors.inspect.enabled);
   ToolRegistry.getInstance().registerOrReplace({
     name: "inspect",
     description: inspectDef.description,
@@ -166,10 +171,10 @@ export function registerGrepTool(state: ActivationState): void {
   state.grepRegisteredRef.current = true;
 }
 
-export function registerLspTool(state: ActivationState): void {
+export function registerLspTool(state: ActivationState, selectors: AffordanceSelectors): void {
   void state;
-  const lspDef = createLspTool();
-  const lspGuidance = getSmartReadToolGuidance("LSP");
+  const lspDef = createLspTool({ affordances: selectors.general.enabled });
+  const lspGuidance = getSmartReadToolGuidance("LSP", selectors.general.enabled);
   ToolRegistry.getInstance().registerOrReplace({
     name: "LSP",
     description: lspDef.description,
@@ -204,6 +209,25 @@ export function registerCoreTools(pi: ExtensionAPI): void {
         ...(promptGuidelines !== undefined ? { promptGuidelines } : {}),
       }),
     );
+  }
+  if (piAffordanceSelectors) {
+    const selectors = piAffordanceSelectors;
+    const inspect = reg.get("inspect");
+    const lsp = reg.get("LSP");
+    if (inspect && lsp) {
+      const inspectGuidance = getSmartReadToolGuidance("inspect", selectors.general.enabled, selectors.inspect.enabled)!;
+      const lspGuidance = getSmartReadToolGuidance("LSP", selectors.general.enabled)!;
+      const variants = selectSurfaceVariants(selectors);
+      recordEffectiveAffordanceIdentity(
+        selectors, variants, lsp.inputSchema, lsp.description,
+        [lspGuidance.snippet, ...lspGuidance.guidelines].join("\n"),
+      );
+      recordEffectiveAffordanceIdentity(
+        selectors, variants, inspect.inputSchema, inspect.description,
+        [inspectGuidance.snippet, ...inspectGuidance.guidelines].join("\n"), "inspect",
+      );
+      logEffectiveAffordanceIdentity();
+    }
   }
 }
 
@@ -303,7 +327,9 @@ export function installResolverAndProviderBestEffort(pi: ExtensionAPI, state: Ac
   } catch {
     /* non-fatal */
   }
-  // Language intelligence RPC provider (post-edit diagnostics)
+  // Language intelligence RPC provider (post-edit diagnostics + staged proposals).
+  // D-81: proposal RPCs stage through SmartEdit under this session's identity,
+  // captured from the live extension context (same Pi session SmartEdit serves).
   try {
     const liBus = pi.events as {
       emit: (c: string, d: unknown) => void;
@@ -311,6 +337,19 @@ export function installResolverAndProviderBestEffort(pi: ExtensionAPI, state: Ac
     };
     const provider = createLanguageIntelligenceProvider(liBus as any);
     state.languageIntelligenceDispose = () => provider.dispose();
+    try {
+      const capture = (_event: unknown, ctx: unknown) => {
+        try {
+          noteLanguageIntelligenceSessionFromContext(ctx as Parameters<typeof noteLanguageIntelligenceSessionFromContext>[0]);
+        } catch {
+          /* non-fatal: proposal staging stays unavailable */
+        }
+      };
+      (pi.on as unknown as (event: string, handler: (event: unknown, ctx: unknown) => void) => void)("session_start", capture);
+      (pi.on as unknown as (event: string, handler: (event: unknown, ctx: unknown) => void) => void)("before_agent_start", capture);
+    } catch {
+      /* non-fatal: proposal staging stays unavailable until identity is captured */
+    }
   } catch {
     /* non-fatal */
   }

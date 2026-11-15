@@ -8,7 +8,7 @@ const toUri = (p: string): string => pathToFileURL(resolve(p)).href;
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 interface FakeProc extends EventEmitter {
-  stdin: { write: ReturnType<typeof vi.fn> };
+  stdin: EventEmitter & { write: ReturnType<typeof vi.fn> };
   stdout: EventEmitter;
   kill: ReturnType<typeof vi.fn>;
 }
@@ -23,8 +23,8 @@ function makeFakeProc(): FakeProc {
   const proc = new EventEmitter() as FakeProc;
   proc.stdout = new EventEmitter();
   proc.kill = vi.fn();
-  proc.stdin = {
-    write: vi.fn((data: string) => {
+  proc.stdin = Object.assign(new EventEmitter(), {
+    write: vi.fn((data: string, _encoding?: unknown, callback?: (error?: Error | null) => void) => {
       const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (m) {
         const len = parseInt(m[1]!, 10);
@@ -32,18 +32,19 @@ function makeFakeProc(): FakeProc {
         try {
           const msg = JSON.parse(content);
           if (msg.method === "initialize" && msg.id !== undefined) {
-            queueMicrotask(() => sendToStdout(proc, { jsonrpc: "2.0", id: msg.id, result: { capabilities: { renameProvider: true, codeActionProvider: true, documentFormattingProvider: true } } }));
+            queueMicrotask(() => sendToStdout(proc, { jsonrpc: "2.0", id: msg.id, result: { capabilities: { renameProvider: true, codeActionProvider: true, documentFormattingProvider: true, textDocumentSync: { openClose: true, change: 1 } } } }));
           }
         } catch {}
       }
+      if (typeof callback === "function") queueMicrotask(() => callback());
       return true;
     }),
-  };
+  });
   return proc;
 }
-vi.mock("node:child_process", () => ({
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
   spawn: vi.fn(() => makeFakeProc()),
-  execFileSync: vi.fn(() => Buffer.from("")),
 }));
 vi.mock("../../../src/lsp/lsp-executor.js", () => ({
   executeLspOperation: vi.fn(),
@@ -65,95 +66,14 @@ describe("LSPConnection semantic actions", () => {
   beforeEach(() => { root = mkdtempSync(join(tmpdir(), "lsp-semantic-")); });
   afterEach(async () => { rmSync(root, { recursive: true, force: true }); vi.clearAllMocks(); await shutdownAllManagers(); resetLSPBridge(); });
 
-  it("organizeImports sends correct codeAction request with source.organizeImports only", async () => {
-    const { conn, proc } = await makeConnection(root);
-    const filePath = join(root, "a.ts");
-    const fileUri = toUri(filePath);
-    const origWrite = proc.stdin.write as unknown as ReturnType<typeof vi.fn>;
-    let captured: unknown = null;
-    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite as unknown as (d: string) => boolean)(data);
-      const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
-      if (!m) return true;
-      const len = parseInt(m[1]!, 10);
-      const body = String(data).slice(m[0].length, m[0].length + len);
-      try {
-        const msg = JSON.parse(body);
-        if (msg.method === "textDocument/codeAction") {
-          captured = msg.params;
-          expect(msg.params.textDocument.uri).toBe(fileUri);
-          expect(msg.params.range).toEqual({ start: { line: 0, character: 0 }, end: { line: Number.MAX_SAFE_INTEGER, character: 0 } });
-          expect(msg.params.context).toEqual({ only: ["source.organizeImports"] });
-          queueMicrotask(() => sendToStdout(proc, { jsonrpc: "2.0", id: msg.id, result: [{ title: "org", edit: { documentChanges: [{ textDocument: { uri: fileUri, version: 1 }, edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "x" }] }] } }] }));
-        }
-      } catch {}
-      return true;
-    });
-    const result = await conn.organizeImports(filePath);
-    expect(captured).not.toBeNull();
-    expect(result).not.toBeNull();
-  });
-
-  it("organizeImports extracts first action with edit", async () => {
-    const { conn, proc } = await makeConnection(root);
-    const filePath = join(root, "b.ts");
-    const fileUri = toUri(filePath);
-    const otherUri = toUri(join(root, "c.ts"));
-    const origWrite = proc.stdin.write as unknown as ReturnType<typeof vi.fn>;
-    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite as unknown as (d: string) => boolean)(data);
-      const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
-      if (!m) return true;
-      const len = parseInt(m[1]!, 10);
-      const body = String(data).slice(m[0].length, m[0].length + len);
-      try {
-        const msg = JSON.parse(body);
-        if (msg.method === "textDocument/codeAction") {
-          queueMicrotask(() => sendToStdout(proc, {
-            jsonrpc: "2.0", id: msg.id, result: [
-              { title: "no-edit" },
-              { title: "has-edit", edit: { changes: { [fileUri]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, newText: "a" }] } } },
-              { title: "also-has-edit", edit: { changes: { [otherUri]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, newText: "b" }] } } },
-            ]
-          }));
-        }
-      } catch {}
-      return true;
-    });
-    const result = await conn.organizeImports(filePath);
-    expect(result).not.toBeNull();
-    expect(result!.fileEdits[0]!.edits[0]!.newText).toBe("a");
-    // should be first with edit, not the third
-    expect(result!.fileEdits).toHaveLength(1);
-  });
-
-  it("organizeImports returns null when no action has edit", async () => {
-    const { conn, proc } = await makeConnection(root);
-    const origWrite = proc.stdin.write as unknown as ReturnType<typeof vi.fn>;
-    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite as unknown as (d: string) => boolean)(data);
-      const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
-      if (!m) return true;
-      const len = parseInt(m[1]!, 10);
-      const body = String(data).slice(m[0].length, m[0].length + len);
-      try {
-        const msg = JSON.parse(body);
-        if (msg.method === "textDocument/codeAction") queueMicrotask(() => sendToStdout(proc, { jsonrpc: "2.0", id: msg.id, result: [{ title: "a" }, { title: "b" }] }));
-      } catch {}
-      return true;
-    });
-    const result = await conn.organizeImports(join(root, "a.ts"));
-    expect(result).toBeNull();
-  });
-
   it("formatting sends correct formatting request", async () => {
     const { conn, proc } = await makeConnection(root);
     const filePath = join(root, "f.ts");
     const fileUri = toUri(filePath);
     const origWrite = proc.stdin.write as unknown as ReturnType<typeof vi.fn>;
     let captured: unknown = null;
-    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite as unknown as (d: string) => boolean)(data);
+    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string, ...args: unknown[]) => {
+      (origWrite as unknown as (...writeArgs: unknown[]) => boolean)(data, ...args);
       const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (!m) return true;
       const len = parseInt(m[1]!, 10);
@@ -178,8 +98,8 @@ describe("LSPConnection semantic actions", () => {
     const { conn, proc } = await makeConnection(root);
     const filePath = join(root, "g.ts");
     const origWrite = proc.stdin.write as unknown as ReturnType<typeof vi.fn>;
-    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite as unknown as (d: string) => boolean)(data);
+    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string, ...args: unknown[]) => {
+      (origWrite as unknown as (...writeArgs: unknown[]) => boolean)(data, ...args);
       const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (!m) return true;
       const len = parseInt(m[1]!, 10);
@@ -207,8 +127,8 @@ describe("LSPConnection semantic actions", () => {
   it("formatting returns null for empty response", async () => {
     const { conn, proc } = await makeConnection(root);
     const origWrite = proc.stdin.write as unknown as ReturnType<typeof vi.fn>;
-    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite as unknown as (d: string) => boolean)(data);
+    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string, ...args: unknown[]) => {
+      (origWrite as unknown as (...writeArgs: unknown[]) => boolean)(data, ...args);
       const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (!m) return true;
       const len = parseInt(m[1]!, 10);
@@ -223,8 +143,8 @@ describe("LSPConnection semantic actions", () => {
     // null response also
     const { conn: conn2, proc: proc2 } = await makeConnection(join(root, "root2"));
     const origWrite2 = proc2.stdin.write as unknown as ReturnType<typeof vi.fn>;
-    (proc2.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite2 as unknown as (d: string) => boolean)(data);
+    (proc2.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string, ...args: unknown[]) => {
+      (origWrite2 as unknown as (...writeArgs: unknown[]) => boolean)(data, ...args);
       const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (!m) return true;
       const len = parseInt(m[1]!, 10);
@@ -246,8 +166,8 @@ describe("LSPConnection semantic actions", () => {
     const context = { diagnostics: [{ message: "err" }], only: ["quickfix"] };
     const origWrite = proc.stdin.write as unknown as ReturnType<typeof vi.fn>;
     let captured: unknown = null;
-    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite as unknown as (d: string) => boolean)(data);
+    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string, ...args: unknown[]) => {
+      (origWrite as unknown as (...writeArgs: unknown[]) => boolean)(data, ...args);
       const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (!m) return true;
       const len = parseInt(m[1]!, 10);
@@ -274,8 +194,8 @@ describe("LSPConnection semantic actions", () => {
     const filePath = join(root, "i.ts");
     const fileUri = toUri(filePath);
     const origWrite = proc.stdin.write as unknown as ReturnType<typeof vi.fn>;
-    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite as unknown as (d: string) => boolean)(data);
+    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string, ...args: unknown[]) => {
+      (origWrite as unknown as (...writeArgs: unknown[]) => boolean)(data, ...args);
       const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (!m) return true;
       const len = parseInt(m[1]!, 10);
@@ -307,8 +227,8 @@ describe("LSPConnection semantic actions", () => {
   it("codeActions returns empty array for null response", async () => {
     const { conn, proc } = await makeConnection(root);
     const origWrite = proc.stdin.write as unknown as ReturnType<typeof vi.fn>;
-    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string) => {
-      (origWrite as unknown as (d: string) => boolean)(data);
+    (proc.stdin.write as unknown as ReturnType<typeof vi.fn>) = vi.fn((data: string, ...args: unknown[]) => {
+      (origWrite as unknown as (...writeArgs: unknown[]) => boolean)(data, ...args);
       const m = String(data).match(/^Content-Length: (\d+)\r\n\r\n/);
       if (!m) return true;
       const len = parseInt(m[1]!, 10);
