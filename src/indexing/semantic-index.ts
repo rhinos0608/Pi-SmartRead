@@ -1,3 +1,4 @@
+import { GEMMA2_ENDPOINT } from "./embedding-gemma2.js";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -210,6 +211,7 @@ export class SemanticIndex {
   private metadata: SemanticMetadata;
   private ready = false;
   private initialized = false;
+  private localWarmRequested = false;
   private disposed = false;
   private updatePromise: Promise<void> | null = null;
   private lastError: string | undefined;
@@ -229,14 +231,23 @@ export class SemanticIndex {
     }));
     const cacheDir = join(this.root, ".pi-smartread");
     const suffix = this.fingerprint.slice(0, 16);
-    this.dbPath = join(cacheDir, `semantic-index-${suffix}.db`);
-    this.metadataPath = join(cacheDir, `semantic-index-${suffix}.json`);
+    // Separate filename namespace keeps HTTP retention from touching local data.
+    const prefix = this.config?.baseUrl === GEMMA2_ENDPOINT ? "semantic-local-index" : "semantic-index";
+    this.dbPath = join(cacheDir, `${prefix}-${suffix}.db`);
+    this.metadataPath = join(cacheDir, `${prefix}-${suffix}.json`);
     this.embed = options.fetchEmbeddings ?? fetchEmbeddings;
     this.discover = options.discoverFiles ?? discoverFiles;
     this.storeFactory = options.storeFactory ?? ((path, dimension) => new SqliteVecStore(path, dimension));
     this.maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
     this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
     this.metadata = emptyMetadata(this.fingerprint);
+  }
+
+  /** Build the local dense index only on a semantic retrieval request. */
+  warmLocalOnDemand(): void {
+    if (this.config?.baseUrl !== GEMMA2_ENDPOINT || this.localWarmRequested) return;
+    this.localWarmRequested = true;
+    void this.initialize().then(() => this.updateIndex()).catch(() => { this.localWarmRequested = false; });
   }
 
   async initialize(): Promise<void> {
@@ -656,6 +667,8 @@ export class SemanticIndex {
    * Best-effort: every error is logged and swallowed, never thrown.
    */
   private gcStaleIndexFiles(): void {
+    // The local-default migration must not delete existing server-built indexes.
+    if (this.config?.baseUrl === GEMMA2_ENDPOINT) return;
     if (!this.persist) return;
     const dir = dirname(this.dbPath);
     try {

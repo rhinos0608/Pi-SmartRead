@@ -455,6 +455,8 @@ export async function runSmartCascade(
         { pattern, searchDir, topK: bigK, contextLines, caseSensitive, cwd, signal, scopedFile, fileGlob },
     );
     if (!semanticIndex?.isAvailable()) {
+        // Smart cascade only: plain literal/regex paths never initialize dense inference.
+        if (exactResult.hits.length === 0) semanticIndex?.warmLocalOnDemand?.();
         degradation.push({ backend: "semantic", code: "index_unavailable" });
         recordDegradation("index_unavailable", "semantic");
         const noIndex = await runNoIndexCascade({

@@ -8,6 +8,8 @@ export default defineConfig({
     testTimeout: 45_000,
     // Setup file for optional dependency checks
     setupFiles: [],
+    // Legacy HTTP/BM25 mocks opt into the HTTP provider; local default is tested explicitly.
+    env: { PI_SMARTREAD_EMBEDDING_PROVIDER: "http" },
     // Environment
     environment: "node",
     // Include test files

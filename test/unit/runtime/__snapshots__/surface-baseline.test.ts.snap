@@ -69,7 +69,7 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
 Prefer narrow params. Large unbounded source reads may return a compact AST outline instead of the full source body, so use offset/limit or symbol for specific slices. After code changes, re-run the reads/inspects/LSP checks that informed decisions.",
   "tools": [
     {
-      "description": "Find files and directories by glob pattern, name fragment, or natural-language description. Returns matching paths grouped by directory, relative to the search root. Respects .gitignore. For line-level content search inside files use grep instead.",
+      "description": "Find files/directories by glob, name fragment or natural language; paths relative to root, grouped by directory; respects .gitignore. Use grep for file contents.",
       "name": "find",
       "schema": {
         "properties": {
@@ -93,14 +93,14 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
       },
     },
     {
-      "description": "Search code for one or more text patterns, symbol names, or concepts. This is the primary broad/textual discovery tool. Provide exactly one of pattern or queries; queries batches up to 10 full searches. Narrow with path, glob, literal, perQueryLimit, contextLines, and maxResults; graphFilter uses "EDGE_TYPE->target"; structural enables ast-grep search. Pattern matching is literal unless compact regex syntax is detected (multi-line patterns and prose with parenthesised asides stay on the smart cascade), literal:true always forces substring matching, and regex:true forces regex matching (pattern must be a valid regex). When auto-detected regex matches nothing on multi-word text, grep falls back to the smart cascade and says so; explicit regex:true never falls back. After discovery, use read for source content at known paths. Use LSP for exact compiler-backed semantics such as definitions, references, types, hierarchy, diagnostics, and refactor safety. Use inspect for aggregate structural or architectural analysis of a known file/directory, and inspect script only for dependent multi-hop chases.",
+      "description": "Discover code/text/concepts via pattern or queries (≤10). Compact regex auto-detected (anchors, classes, escapes, alternation, groups, foo.*bar). Multiline, prose asides and isolated .* or .+ in multiword text use smart cascade. Zero auto-regex hits on multiword text retry smart with notice. Use read for known source, LSP for semantics/refactors, inspect for structure.",
       "name": "grep",
       "schema": {
-        "description": "Primary textual/code discovery search. Provide exactly one of pattern or queries. Narrow with path/glob/literal/regex/perQueryLimit/contextLines; use graphFilter for graph-constrained hits and structural for ast-grep queries. Use LSP instead when exact semantic symbol resolution, references, types, hierarchy, or diagnostics are required.",
+        "description": "Exactly one of pattern or queries.",
         "properties": {
           "contextLines": {
             "default": 2,
-            "description": "Lines of context per match (default: 2, max: 20). Applies after the global output cap.",
+            "description": "Per match after global cap (2, max 20).",
             "maximum": 20,
             "minimum": 0,
             "type": "number",
@@ -110,7 +110,7 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
             "type": "string",
           },
           "graphFilter": {
-            "description": "Filter results by graph relationship. Format: "EDGE_TYPE->target" e.g. "CALLS->auth.login" or "IMPORTED_BY->src/core".",
+            "description": "EDGE_TYPE->target, e.g. CALLS->auth.login or IMPORTED_BY->src/core.",
             "type": "string",
           },
           "ignoreCase": {
@@ -119,43 +119,43 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
           },
           "limit": {
             "default": 20,
-            "description": "Deprecated alias for per-query limit (default: 20, max: 100). Use perQueryLimit instead; perQueryLimit wins when both are given.",
+            "description": "Deprecated (20, max 100). Prefer perQueryLimit.",
             "maximum": 100,
             "minimum": 1,
             "type": "number",
           },
           "literal": {
-            "description": "Force exact substring. Disables regex auto-detect, BM25, and semantic (default: false).",
+            "description": "Exact substring only. Disables auto-regex, BM25 and semantic.",
             "type": "boolean",
           },
           "maxResults": {
-            "description": "Global max rendered hits across all queries after cross-query dedup (default: 100, max: 200).",
+            "description": "Global deduplicated hit cap (100, max 200).",
             "maximum": 200,
             "minimum": 1,
             "type": "number",
           },
           "path": {
-            "description": "Directory or file to search in (default: cwd).",
+            "description": "File/directory (default cwd).",
             "type": "string",
           },
           "pattern": {
-            "description": "Literal substring by default. Compact regex syntax (|, ^, $, [class], {n}, \\d/\\w/\\s/\\b, \\. or compact foo.*bar / (group) without inner spaces) auto-routes to regex. Multi-line patterns, prose with parenthesised asides, and isolated .* / .+ in multi-word text stay on the smart cascade. Set regex:true to force regex (must be valid, never falls back) or literal:true to force substring. If auto-detected regex matches nothing on multi-word text, grep falls back to the smart cascade and says so. Provide pattern or queries, not both.",
+            "description": "Literal by default. See auto-regex rules above. Provide pattern or queries, not both.",
             "minLength": 1,
             "type": "string",
           },
           "perQueryLimit": {
-            "description": "Max results per query (default: 20, max: 50). Wins over deprecated limit when both are given.",
+            "description": "Per query (20, max 50), overrides limit.",
             "maximum": 50,
             "minimum": 1,
             "type": "number",
           },
           "queries": {
-            "description": "Multiple searches to run in one call. Top-level options are shared defaults; per-query options override them.",
+            "description": "Per-query options override shared defaults.",
             "items": {
               "properties": {
                 "contextLines": {
                   "default": 2,
-                  "description": "Lines of context per match (default: 2, max: 20). Applies after the global output cap.",
+                  "description": "Per match after global cap (2, max 20).",
                   "maximum": 20,
                   "minimum": 0,
                   "type": "number",
@@ -165,7 +165,7 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
                   "type": "string",
                 },
                 "graphFilter": {
-                  "description": "Filter results by graph relationship. Format: "EDGE_TYPE->target" e.g. "CALLS->auth.login" or "IMPORTED_BY->src/core".",
+                  "description": "EDGE_TYPE->target, e.g. CALLS->auth.login or IMPORTED_BY->src/core.",
                   "type": "string",
                 },
                 "ignoreCase": {
@@ -174,36 +174,36 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
                 },
                 "limit": {
                   "default": 20,
-                  "description": "Deprecated alias for per-query limit (default: 20, max: 100). Use perQueryLimit instead; perQueryLimit wins when both are given.",
+                  "description": "Deprecated (20, max 100). Prefer perQueryLimit.",
                   "maximum": 100,
                   "minimum": 1,
                   "type": "number",
                 },
                 "literal": {
-                  "description": "Force exact substring. Disables regex auto-detect, BM25, and semantic (default: false).",
+                  "description": "Exact substring only. Disables auto-regex, BM25 and semantic.",
                   "type": "boolean",
                 },
                 "path": {
-                  "description": "Directory or file to search in (default: cwd).",
+                  "description": "File/directory (default cwd).",
                   "type": "string",
                 },
                 "pattern": {
-                  "description": "Literal substring by default. Compact regex syntax (|, ^, $, [class], {n}, \\d/\\w/\\s/\\b, \\. or compact foo.*bar / (group) without inner spaces) auto-routes to regex. Multi-line patterns, prose with parenthesised asides, and isolated .* / .+ in multi-word text stay on the smart cascade. Set regex:true to force regex (must be valid, never falls back) or literal:true to force substring. If auto-detected regex matches nothing on multi-word text, grep falls back to the smart cascade and says so.",
+                  "description": "Literal by default. See auto-regex rules above.",
                   "minLength": 1,
                   "type": "string",
                 },
                 "perQueryLimit": {
-                  "description": "Max results per query (default: 20, max: 50). Wins over deprecated limit when both are given.",
+                  "description": "Per query (20, max 50), overrides limit.",
                   "maximum": 50,
                   "minimum": 1,
                   "type": "number",
                 },
                 "regex": {
-                  "description": "Force regex matching. Pattern must be a valid regex; conflicts with literal:true.",
+                  "description": "Valid regex only, no fallback. Conflicts with literal.",
                   "type": "boolean",
                 },
                 "skip": {
-                  "description": "Matches to skip (pagination) for structural search — routes into structural.skip.",
+                  "description": "Alias for structural.skip.",
                   "minimum": 0,
                   "type": "number",
                 },
@@ -215,7 +215,7 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
                       "type": "boolean",
                     },
                     "language": {
-                      "description": "Structural language override (e.g. 'typescript', 'python').",
+                      "description": "ast-grep language override.",
                       "type": "string",
                     },
                     "skip": {
@@ -237,11 +237,11 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
             "type": "array",
           },
           "regex": {
-            "description": "Force regex matching. Pattern must be a valid regex; conflicts with literal:true.",
+            "description": "Valid regex only, no fallback. Conflicts with literal.",
             "type": "boolean",
           },
           "skip": {
-            "description": "Matches to skip (pagination) for structural search — routes into structural.skip.",
+            "description": "Alias for structural.skip.",
             "minimum": 0,
             "type": "number",
           },
@@ -253,7 +253,7 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
                 "type": "boolean",
               },
               "language": {
-                "description": "Structural language override (e.g. 'typescript', 'python').",
+                "description": "ast-grep language override.",
                 "type": "string",
               },
               "skip": {
@@ -269,11 +269,11 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
       },
     },
     {
-      "description": "Inspect aggregate code structure and repository architecture for already-known targets. Use { mode: "file", path, analysis? } for structural facts such as dependencies/dependents, call graph, impact, dead code, routes, diff mapping, and quality signals. Use { mode: "directory", path, analysis? } for repository maps, graph summaries, clusters, layers, service boundaries, hotspots, routes, and other architectural views. Use { mode: "script", script, path? } only for bounded dependent multi-hop investigations. Do not use inspect for exact compiler-backed semantic lookup or navigation. Use LSP for definitions, references, implementations, hover, document/workspace symbols, type/call hierarchy, diagnostics, completion/signature/inlay information, and refactor proposals. Use read when you simply need the contents of a known file.",
+      "description": "Aggregate structural facts for known targets: file mode for dependencies/dependents, calls, impact, dead code, routes, diff mapping, quality signals; directory mode for maps, graph summaries, clusters, layers, boundaries, hotspots, routes. Script mode only for bounded dependent multi-hop investigations. Use LSP for definitions, references and diagnostics; read for known source.",
       "name": "inspect",
       "schema": {
         "additionalProperties": false,
-        "description": "Inspect known code structure and repository architecture. Modes: file (aggregate structural facts + quality signals), directory (repo map + architecture), script (bounded dependent multi-hop composition). Use LSP instead for exact compiler/language-server semantics such as definitions, references, hover, symbols, type/call hierarchy, diagnostics, completion, and refactor proposals.",
+        "description": "Known structural targets only. Use LSP for semantic navigation.",
         "properties": {
           "analysis": {
             "anyOf": [
@@ -448,7 +448,7 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
                 "type": "object",
               },
             ],
-            "description": "Aggregate structural analysis only: file signals/call graph/impact/dead-code/routes, or directory repo map/clusters/layers/boundaries. Do not use for definitions, references, hover, language-server symbols, or diagnostics; use LSP for those. Fields belonging to the other inspect mode are rejected at runtime.",
+            "description": "Mode-specific only. Cross-mode fields rejected. Use LSP for exact symbols or diagnostics.",
           },
           "mode": {
             "anyOf": [
@@ -465,10 +465,10 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
                 "type": "string",
               },
             ],
-            "description": "Structural/contextual inspect mode. Use file for one artifact, directory for repository architecture, or script for a dependent multi-hop read-only investigation. For compiler-backed semantic lookup/navigation use LSP instead.",
+            "description": "file/directory require path. script requires read-only dependent investigation.",
           },
           "path": {
-            "description": "Known file or directory target. Required for file/directory; optional cwd anchor for script.",
+            "description": "File/directory or optional script cwd.",
             "type": "string",
           },
           "script": {

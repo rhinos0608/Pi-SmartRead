@@ -10,7 +10,7 @@
  *   incremental → graph; failed results never mutate state
  * - all advisory fallbacks are best-effort and never block the result
  */
-import { resolve as pathResolve } from "node:path";
+import { relative, resolve as pathResolve } from "node:path";
 import { detectBashMisuseHint } from "./runtime/bash-misuse-hint.js";
 import { canonicalPathOrFallback } from "./canonical-path.js";
 import { coerceText } from "./utils.js";
@@ -269,6 +269,8 @@ export function finalizeGuardedResult(state: ActivationState, s: PipelineState, 
 // ── Pipeline state ───────────────────────────────────────────────────
 
 export interface PipelineState {
+  /** Session workspace, not the host process directory. */
+  cwd?: string;
   toolName: string;
   toolCallId: string;
   input: Record<string, unknown>;
@@ -288,7 +290,7 @@ function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
     (s.toolName === "write" || s.toolName === "edit" || s.toolName === "transfer" || s.toolName === "graph_mutate");
   const mutationResources = failedMutation
     ? []
-    : mutationResourcesForTool(s.toolName, s.input, s.changedPaths, process.cwd());
+    : mutationResourcesForTool(s.toolName, s.input, s.changedPaths, s.cwd ?? process.cwd());
   if (mutationResources.length > 0) {
     state.hygieneTracker.recordMutation(mutationResources, { resultId: s.toolCallId, tool: s.toolName });
     return;
@@ -296,7 +298,7 @@ function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
   const metadata = buildContextHygieneMetadata({
     tool: s.toolName,
     classification: failedMutation ? "read-context" : classificationForTool(s.toolName),
-    resources: failedMutation ? [] : resourcesForTool(s.toolName, s.input, process.cwd()),
+    resources: failedMutation ? [] : resourcesForTool(s.toolName, s.input, s.cwd ?? process.cwd()),
   });
   state.hygieneTracker.record(metadata, { resultId: s.toolCallId });
 }
@@ -356,24 +358,24 @@ async function closeLspFiles(paths: string[], root: string): Promise<void> {
   }
 }
 
-async function trackReadDocument(lspInput: Record<string, unknown>): Promise<void> {
+async function trackReadDocument(lspInput: Record<string, unknown>, cwd: string): Promise<void> {
   const readPath = stringField(lspInput, "path") ?? stringField(lspInput, "filePath");
   if (!readPath) return;
   // Shared canonicalizer only — direct reads stay ungated by
   // PI_SMARTREAD_ALLOWED_ROOT. A resolution failure propagates (no
   // process.cwd() fallback); bridge failures stay best-effort below.
-  const root = canonicalizeWorkspaceRoot(process.cwd());
+  const root = canonicalizeWorkspaceRoot(cwd);
   await getLSPBridge()
     .then((bridge) => bridge?.openFile(readPath, root))
     .catch(() => {});
 }
 
-function trackGraphMutateClose(lspInput: Record<string, unknown>): Promise<void> {
+function trackGraphMutateClose(lspInput: Record<string, unknown>, cwd: string): Promise<void> {
   const closePaths = [stringField(lspInput, "from"), stringField(lspInput, "to")].filter(
     (p): p is string => typeof p === "string",
   );
   if (closePaths.length === 0) return Promise.resolve();
-  const root = stringField(lspInput, "root") ?? process.cwd();
+  const root = stringField(lspInput, "root") ?? cwd;
   return closeLspFiles(closePaths, root);
 }
 
@@ -382,18 +384,18 @@ function trackMutationClose(s: PipelineState, lspInput: Record<string, unknown>)
   if (mutationApplied(s.details) === false) return Promise.resolve();
   const editPaths =
     s.changedPaths.length > 0 ? s.changedPaths : stringField(lspInput, "path") ? [lspInput.path as string] : [];
-  return closeLspFiles(editPaths, process.cwd());
+  return closeLspFiles(editPaths, s.cwd ?? process.cwd());
 }
 
 export async function trackLspDocuments(s: PipelineState): Promise<void> {
   if (!s.toolCallId || !s.outputEvent.input) return;
   const lspInput = s.outputEvent.input as Record<string, unknown>;
   if (s.toolName === "read") {
-    await trackReadDocument(lspInput);
+    await trackReadDocument(lspInput, s.cwd ?? process.cwd());
     return;
   }
   if (s.toolName === "graph_mutate") {
-    await trackGraphMutateClose(lspInput);
+    await trackGraphMutateClose(lspInput, s.cwd ?? process.cwd());
     return;
   }
   if (s.toolName === "write" || s.toolName === "edit" || s.toolName === "transfer") await trackMutationClose(s, lspInput);
@@ -408,13 +410,14 @@ const CACHE_INVALIDATING_MUTATION_TOOLS = new Set(["write", "edit", "transfer", 
  * incremental once, then graph. graph_mutate invalidates the graph only.
  */
 /** Per-target invalidation: fs-scan → semantic per path. Advisory; never throws. */
-function invalidateMutationTargets(targets: string[]): void {
+function invalidateMutationTargets(targets: string[], cwd: string): void {
   for (const target of targets) {
-    invalidateFsScanCache(target);
+    const absoluteTarget = canonicalResourcePath(target, cwd);
+    invalidateFsScanCache(absoluteTarget);
     try {
-      const semIdx = getSemanticIndex(process.cwd());
+      const semIdx = getSemanticIndex(absoluteTarget);
       if (semIdx && typeof semIdx.markFilesStale === "function") {
-        semIdx.markFilesStale([target]);
+        semIdx.markFilesStale([relative(semIdx.root, absoluteTarget)]);
       }
     } catch {
       // semantic invalidation is advisory
@@ -438,9 +441,9 @@ export function invalidateCachesOnMutation(s: PipelineState): void {
       : [s.input.path, s.input.filePath, s.input.relative_path].filter(
           (p): p is string => typeof p === "string",
         );
-  invalidateMutationTargets(targets);
+  invalidateMutationTargets(targets, s.cwd ?? process.cwd());
   try {
-    getIncrementalIndex(process.cwd()).invalidate();
+    getIncrementalIndex(s.cwd ?? process.cwd()).invalidate();
   } catch {
     // incremental-index invalidation is advisory
   }
@@ -646,7 +649,7 @@ export async function runDiagnosticsFallbackStep(s: PipelineState): Promise<void
       isError: s.outputEvent.isError,
       input: s.outputEvent.input as Record<string, unknown> | undefined,
       content: s.outputEvent.content,
-      cwd: process.cwd(),
+      cwd: s.cwd ?? process.cwd(),
     });
     if (fallback) {
       s.outputEvent = { ...s.outputEvent, content: fallback.content };
@@ -670,7 +673,7 @@ export async function runImpactSummaryStep(s: PipelineState): Promise<void> {
       input: s.outputEvent.input as Record<string, unknown> | undefined,
       details: ((s.outputEvent.details ?? {}) as Record<string, unknown>),
       content: s.outputEvent.content,
-      cwd: process.cwd(),
+      cwd: s.cwd ?? process.cwd(),
     });
     if (impact) {
       s.outputEvent = { ...s.outputEvent, content: impact.content };
@@ -717,9 +720,10 @@ function resolveChangedPaths(event: any, workspaceRoot: string): string[] {
   return lspApplyChangedPathsForEvent(event, workspaceRoot);
 }
 
-export async function handleToolResult(state: ActivationState, event: any): Promise<any> {
-  const workspaceRoot = canonicalizeWorkspaceRoot(process.cwd());
+export async function handleToolResult(state: ActivationState, event: any, cwd = process.cwd()): Promise<any> {
+  const workspaceRoot = canonicalizeWorkspaceRoot(cwd);
   const s: PipelineState = {
+    cwd: workspaceRoot,
     toolName: event.toolName as string,
     toolCallId: event.toolCallId as string,
     input: (event.input ?? {}) as Record<string, unknown>,

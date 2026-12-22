@@ -51,7 +51,7 @@ const FindSchema = Type.Object({
 
 type FindInput = Static<typeof FindSchema>;
 
-export const FIND_DESCRIPTION = `Find files and directories by glob pattern, name fragment, or natural-language description. Returns matching paths grouped by directory, relative to the search root. Respects .gitignore. For line-level content search inside files use grep instead.`;
+export const FIND_DESCRIPTION = `Find files/directories by glob, name fragment or natural language; paths relative to root, grouped by directory; respects .gitignore. Use grep for file contents.`;
 
 export interface FindToolOptions {
     readonly resolver?: {

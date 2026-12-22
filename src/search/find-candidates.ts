@@ -302,7 +302,8 @@ async function defaultSemanticFileScores(root: string, query: string): Promise<M
     try {
         const { getSemanticIndex } = await import("../indexing/semantic-index-registry.js");
         const index = getSemanticIndex(root);
-        // Never triggers a build: only an already-available index is read.
+        // Start local indexing lazily in the background on a natural-language search.
+        index?.warmLocalOnDemand?.();
         if (!index?.isAvailable()) return scores;
         const results = await index.search(query, { topK: NL_CANDIDATE_CAP });
         for (const result of results) {

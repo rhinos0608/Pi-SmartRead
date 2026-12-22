@@ -56,7 +56,7 @@ const RangeSchema = Type.Object(
   },
   {
     description:
-      "0-based range. Used only by range-aware operations such as codeActions, resolveCodeAction, formatRange, inlayHints, and semanticTokens.",
+      "Zero-based. Range-aware ops only (codeActions, resolveCodeAction, formatRange, inlay hints, semantic tokens).",
   },
 );
 
@@ -72,9 +72,7 @@ const OperationSchema = Type.Unsafe<StrictOperation>({
   type: "string",
   enum: [...STRICT_LSP_OPERATIONS],
   description:
-    "Strict operation. Allowed values: " +
-    STRICT_LSP_OPERATIONS.join(", ") +
-    ". There is no listOperations discovery operation; use this schema as the operation inventory.",
+    "Enum only. No listOperations.",
 });
 
 const LspSchema = Type.Object(
@@ -84,17 +82,17 @@ const LspSchema = Type.Object(
       description: "Workspace root override. Global field valid on every operation.",
     })),
     server: Type.Optional(Type.String({
-      description: "Exact server descriptor id. Global field; routes only to that server, with no fuzzy fallback.",
+      description: "Exact server descriptor ID only.",
     })),
     path: Type.Optional(Type.String({
       description:
-        "Target file path for document/position operations. Not valid for workspaceSymbols, hierarchy follow-ups, capabilities, sessionStatus, or raw request.",
+        "Document/position ops only. Omit for workspaceSymbols, hierarchy follow-ups, capabilities, sessionStatus and request.",
     })),
     position: Type.Optional(Type.Object(
       PositionSchema.properties,
       {
         description:
-          "0-based position for navigation, hierarchy prepare, rename, completion, signatureHelp, formatOnType, and selectionRanges.",
+          "Zero-based line/character for navigation, hierarchy prep, rename, completion, signatureHelp, formatOnType, selectionRanges.",
       },
     )),
     range: Type.Optional(RangeSchema),
@@ -112,7 +110,7 @@ const LspSchema = Type.Object(
     })),
     item: Type.Optional(Type.Record(Type.String(), Type.Unknown(), {
       description:
-        "Exact returned item for incomingCalls/outgoingCalls, supertypes/subtypes, resolveCompletion, or resolveInlayHint.",
+        "Exact returned item for incomingCalls/outgoingCalls, supertypes/subtypes, resolveCompletion or resolveInlayHint.",
     })),
     newName: Type.Optional(Type.String({
       minLength: 1,
@@ -121,7 +119,7 @@ const LspSchema = Type.Object(
     method: Type.Optional(Type.String({
       minLength: 1,
       description:
-        "Required raw LSP method when operation is request. Subject to the observational read-only allowlist.",
+        "request only. Read-only allowlist.",
     })),
     params: Type.Optional(Type.Record(Type.String(), Type.Unknown(), {
       description: "Raw params for operation request only.",
@@ -130,7 +128,7 @@ const LspSchema = Type.Object(
       description: "Optional findReferences flag.",
     })),
     context: Type.Optional(Type.Record(Type.String(), Type.Unknown(), {
-      description: "Optional context for codeActions and resolveCodeAction (the same full discovery query), completion, or signatureHelp only.",
+      description: "Completion/signatureHelp or code actions (same full discovery query on resolve).",
     })),
     selection: Type.Optional(Type.Object({
       actionId: Type.String({ minLength: 1, description: "Opaque action identity returned by codeActions." }),
@@ -152,14 +150,14 @@ const LspSchema = Type.Object(
     proposalId: Type.Optional(Type.String({
       minLength: 1,
       description:
-        "Proposal id returned by rename, resolveCodeAction, or formatting results; required for applyProposal only.",
+        "applyProposal only. Required ID from rename, resolved action or formatting.",
     })),
   },
   {
     // additionalProperties left open so foreign fields reach execute(),
     // where validateStrictRequest rejects them via the tool error path.
     description:
-      "Strict compiler/language-server semantics (read-only except applyProposal). Use this tool for exact definitions, references, implementations, hover, symbols, type/call hierarchy, diagnostics, completion/signature/inlay information, semantic tokens, and refactor proposals. Use inspect instead for aggregate structural or architectural analysis such as dependency/call-graph summaries, impact, dead code, routes, repo maps, clusters, layers, or service boundaries. Use only the enumerated operation values. Global fields: operation/workspace/server/timeoutMs/limit/cursor. All other fields are operation-specific; foreign fields are rejected. In particular workspaceSymbols is { operation: \"workspaceSymbols\", query } and must not include path.",
+      "Global: operation/workspace/server/timeoutMs/limit/cursor. Reject foreign fields per operation. Use inspect instead for aggregate structure.",
   },
 );
 
@@ -182,7 +180,7 @@ const LspAffordanceSchema = Type.Object(
 
 type LspInput = Static<typeof LspSchema>;
 
-export const LSP_DESCRIPTION = `Compiler/language-server semantic intelligence, read-only except applyProposal. Use LSP for exact definitions, declarations, references, implementations, hover, document/workspace symbols, type/call hierarchy, diagnostics, completion/signature/inlay information, semantic tokens, and refactor/code-action proposals. Use inspect instead for aggregate structural or architectural analysis such as dependency and call-graph summaries, blast radius, dead code, routes, repository maps, clusters, layers, service boundaries, hotspots, and quality signals. Use grep for broad/textual discovery and read for source content at already-known paths. The operation field is an explicit enum; do not invent discovery operations such as listOperations. Use workspaceSymbols with { operation: "workspaceSymbols", query } and no path. Position-based operations such as findReferences use { path, position: { line, character } } with 0-based coordinates in the server's negotiated encoding. Hierarchy/resolve follow-ups consume the exact returned item. The server field routes to one exact server descriptor only, with no fuzzy or silent fallback. Rename, formatting, and resolved code-action (resolveCodeAction) results are proposals; when SmartEdit is loaded they include a proposalId, and applyProposal is the only mutating operation — it applies that staged proposal through SmartEdit's evidence-checked edit path. Foreign fields and missing required fields are tool errors; an "unavailable" envelope is a valid routing outcome. TypeScript language-server sessions run semantic-only (no partial syntax-server answers): cold starts may answer slowly or time out rather than return fast partial results. meta.readiness is advisory observed evidence (engine progress), while meta.freshness describes synchronized document content; neither asserts index completeness.`;
+export const LSP_DESCRIPTION = `Compiler/LSP semantic navigation (definitions, references, hover, symbols, hierarchy), diagnostics, completion/signature/inlays, semantic tokens and refactor proposals; read-only except applyProposal. Use inspect for aggregate structural analysis, grep for discovery, read for known source. Explicit operation enum; workspaceSymbols takes query without path. Positions are 0-based in negotiated encoding; hierarchy/resolve require exact returned item. Use exact server descriptor, no fallback. Rename/format/resolveCodeAction stage proposals (proposalId with SmartEdit); only applyProposal mutates via evidence-checked SmartEdit. Foreign/missing fields error; unavailable is valid. TS semantic-only cold starts may be slow/time out. meta.readiness is observed progress, freshness is document sync; neither guarantees index completeness.`;
 
 export const LSP_AFFORDANCE_DESCRIPTION = `${LSP_DESCRIPTION} Opt-in affordances add exact declaration-name anchors on supported navigation operations and the investigate recipe (definition, type, references, implementations, callers). Pathless symbol targets are discovery-only and never dispatched.`;
 

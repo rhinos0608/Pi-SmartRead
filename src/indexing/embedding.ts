@@ -1,3 +1,4 @@
+import { GEMMA2_ENDPOINT, GEMMA2_MODEL, embedGemma2 } from "./embedding-gemma2.js";
 import {
   formatEmbeddingInputs,
   type EmbeddingInputType,
@@ -86,6 +87,7 @@ export const MAX_CONCURRENT_SHARDS = 4;
 
 export async function fetchEmbeddings(req: EmbedRequest): Promise<EmbedResult> {
   const formattedInputs = formatEmbeddingInputs(req);
+  if (req.baseUrl === GEMMA2_ENDPOINT && req.model === GEMMA2_MODEL) return { vectors: await embedGemma2(formattedInputs) };
 
   // Token validation before sending
   let totalTokens = 0;
@@ -187,6 +189,7 @@ export async function fetchEmbeddings(req: EmbedRequest): Promise<EmbedResult> {
  * to account for serialized shard execution.
  */
 export async function fetchEmbeddingsSharded(req: EmbedRequest): Promise<EmbedResult> {
+  if (req.baseUrl === GEMMA2_ENDPOINT && req.model === GEMMA2_MODEL) return fetchEmbeddings(req);
   const formattedInputs = formatEmbeddingInputs(req);
 
   // Per-input token validation (same as fetchEmbeddings)

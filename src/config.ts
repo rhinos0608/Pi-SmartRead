@@ -1,3 +1,4 @@
+import { GEMMA2_ENDPOINT, GEMMA2_MODEL } from "./indexing/embedding-gemma2.js";
 import { readFileSync, existsSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 
@@ -269,9 +270,9 @@ function loadRaw(cwd?: string): RawConfig {
   // Security: repo-level config is untrusted for network endpoints.
   // Only use environment variables for baseUrl and API keys.
   // Non-network settings (model, chunk sizes, feature flags) may come from file.
-  const baseUrl =
-    process.env.PI_SMARTREAD_EMBEDDING_BASE_URL ??
-    process.env.EMBEDDING_BASE_URL;
+  const provider = process.env.PI_SMARTREAD_EMBEDDING_PROVIDER ?? "local";
+  if (!["local", "http", "off"].includes(provider)) throw new Error("PI_SMARTREAD_EMBEDDING_PROVIDER must be local, http, or off");
+  const baseUrl = provider === "http" ? (process.env.PI_SMARTREAD_EMBEDDING_BASE_URL ?? process.env.EMBEDDING_BASE_URL) : undefined;
   const rerankerBaseUrl = process.env.PI_SMARTREAD_RERANKER_BASE_URL;
 
   // Network endpoints are trusted only from the user's environment.
@@ -284,12 +285,9 @@ function loadRaw(cwd?: string): RawConfig {
   }
 
   return {
-    baseUrl,
-    model:
-      fromFile.model ??
-      process.env.PI_SMARTREAD_EMBEDDING_MODEL ??
-      process.env.EMBEDDING_MODEL,
-    apiKey: process.env.PI_SMARTREAD_EMBEDDING_API_KEY,
+    baseUrl: provider === "local" ? GEMMA2_ENDPOINT : baseUrl,
+    model: provider === "local" ? GEMMA2_MODEL : (fromFile.model ?? process.env.PI_SMARTREAD_EMBEDDING_MODEL ?? process.env.EMBEDDING_MODEL),
+    apiKey: provider === "http" ? process.env.PI_SMARTREAD_EMBEDDING_API_KEY : undefined,
     chunkSizeChars:
       fromFile.chunkSizeChars ??
       (process.env.PI_SMARTREAD_CHUNK_SIZE ? parseInt(process.env.PI_SMARTREAD_CHUNK_SIZE, 10) : undefined),

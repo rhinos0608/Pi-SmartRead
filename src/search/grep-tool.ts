@@ -52,29 +52,29 @@ export { _bm25CorpusCacheForTests, _resetBm25CorpusCacheForTests, _bm25CacheBenc
 // ── Schema ──────────────────────────────────────────────────────────
 
 const StructuralSchema = Type.Object({
-    language: Type.Optional(Type.String({ description: "Structural language override (e.g. 'typescript', 'python')." })),
+    language: Type.Optional(Type.String({ description: "ast-grep language override." })),
     skip: Type.Optional(Type.Number({ description: "Matches to skip (pagination).", minimum: 0 })),
     groupByFile: Type.Optional(Type.Boolean({ description: "Group matches by file." })),
 }, { description: "Structural search options (ast-grep)." });
 
 const GrepOptionProperties = {
-    path: Type.Optional(Type.String({ description: "Directory or file to search in (default: cwd)." })),
+    path: Type.Optional(Type.String({ description: "File/directory (default cwd)." })),
     glob: Type.Optional(Type.String({ description: "File filter, e.g. '*.ts' or 'src/**/*.py'." })),
     ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default: false)." })),
-    literal: Type.Optional(Type.Boolean({ description: "Force exact substring. Disables regex auto-detect, BM25, and semantic (default: false)." })),
-    regex: Type.Optional(Type.Boolean({ description: "Force regex matching. Pattern must be a valid regex; conflicts with literal:true." })),
-    limit: Type.Optional(Type.Number({ description: "Deprecated alias for per-query limit (default: 20, max: 100). Use perQueryLimit instead; perQueryLimit wins when both are given.", default: 20, minimum: 1, maximum: 100 })),
-    perQueryLimit: Type.Optional(Type.Number({ description: "Max results per query (default: 20, max: 50). Wins over deprecated limit when both are given.", minimum: 1, maximum: 50 })),
-    contextLines: Type.Optional(Type.Number({ description: "Lines of context per match (default: 2, max: 20). Applies after the global output cap.", default: 2, minimum: 0, maximum: 20 })),
-    graphFilter: Type.Optional(Type.String({ description: 'Filter results by graph relationship. Format: "EDGE_TYPE->target" e.g. "CALLS->auth.login" or "IMPORTED_BY->src/core".' })),
+    literal: Type.Optional(Type.Boolean({ description: "Exact substring only. Disables auto-regex, BM25 and semantic." })),
+    regex: Type.Optional(Type.Boolean({ description: "Valid regex only, no fallback. Conflicts with literal." })),
+    limit: Type.Optional(Type.Number({ description: "Deprecated (20, max 100). Prefer perQueryLimit.", default: 20, minimum: 1, maximum: 100 })),
+    perQueryLimit: Type.Optional(Type.Number({ description: "Per query (20, max 50), overrides limit.", minimum: 1, maximum: 50 })),
+    contextLines: Type.Optional(Type.Number({ description: "Per match after global cap (2, max 20).", default: 2, minimum: 0, maximum: 20 })),
+    graphFilter: Type.Optional(Type.String({ description: "EDGE_TYPE->target, e.g. CALLS->auth.login or IMPORTED_BY->src/core." })),
     structural: Type.Optional(StructuralSchema),
 };
 // Top-level skip routes into structural.skip (WP-SR4 fix: wiring for pagination when combined with graphFilter)
 const TopLevelSkipProperty = {
-    skip: Type.Optional(Type.Number({ description: "Matches to skip (pagination) for structural search — routes into structural.skip.", minimum: 0 })),
+    skip: Type.Optional(Type.Number({ description: "Alias for structural.skip.", minimum: 0 })),
 };
 
-const PATTERN_DESCRIPTION = "Literal substring by default. Compact regex syntax (|, ^, $, [class], {n}, \\d/\\w/\\s/\\b, \\. or compact foo.*bar / (group) without inner spaces) auto-routes to regex. Multi-line patterns, prose with parenthesised asides, and isolated .* / .+ in multi-word text stay on the smart cascade. Set regex:true to force regex (must be valid, never falls back) or literal:true to force substring. If auto-detected regex matches nothing on multi-word text, grep falls back to the smart cascade and says so.";
+const PATTERN_DESCRIPTION = "Literal by default. See auto-regex rules above.";
 
 const GrepQuerySchema = Type.Object({
     pattern: Type.String({ description: PATTERN_DESCRIPTION, minLength: 1 }),
@@ -85,21 +85,21 @@ const GrepQuerySchema = Type.Object({
 const GrepSchema = Type.Object({
     pattern: Type.Optional(Type.String({ description: `${PATTERN_DESCRIPTION} Provide pattern or queries, not both.`, minLength: 1 })),
     queries: Type.Optional(Type.Array(GrepQuerySchema, {
-        description: "Multiple searches to run in one call. Top-level options are shared defaults; per-query options override them.",
+        description: "Per-query options override shared defaults.",
         minItems: 1,
         maxItems: 10,
     })),
-    maxResults: Type.Optional(Type.Number({ description: "Global max rendered hits across all queries after cross-query dedup (default: 100, max: 200).", minimum: 1, maximum: 200 })),
+    maxResults: Type.Optional(Type.Number({ description: "Global deduplicated hit cap (100, max 200).", minimum: 1, maximum: 200 })),
     ...GrepOptionProperties,
     ...TopLevelSkipProperty,
 }, {
-    description: "Primary textual/code discovery search. Provide exactly one of pattern or queries. Narrow with path/glob/literal/regex/perQueryLimit/contextLines; use graphFilter for graph-constrained hits and structural for ast-grep queries. Use LSP instead when exact semantic symbol resolution, references, types, hierarchy, or diagnostics are required.",
+    description: "Exactly one of pattern or queries.",
 });
 
 type GrepInput = Static<typeof GrepSchema>;
 export type GrepQueryInput = Static<typeof GrepQuerySchema>;
 
-export const GREP_DESCRIPTION = `Search code for one or more text patterns, symbol names, or concepts. This is the primary broad/textual discovery tool. Provide exactly one of pattern or queries; queries batches up to 10 full searches. Narrow with path, glob, literal, perQueryLimit, contextLines, and maxResults; graphFilter uses "EDGE_TYPE->target"; structural enables ast-grep search. Pattern matching is literal unless compact regex syntax is detected (multi-line patterns and prose with parenthesised asides stay on the smart cascade), literal:true always forces substring matching, and regex:true forces regex matching (pattern must be a valid regex). When auto-detected regex matches nothing on multi-word text, grep falls back to the smart cascade and says so; explicit regex:true never falls back. After discovery, use read for source content at known paths. Use LSP for exact compiler-backed semantics such as definitions, references, types, hierarchy, diagnostics, and refactor safety. Use inspect for aggregate structural or architectural analysis of a known file/directory, and inspect script only for dependent multi-hop chases.`;
+export const GREP_DESCRIPTION = "Discover code/text/concepts via pattern or queries (≤10). Compact regex auto-detected (anchors, classes, escapes, alternation, groups, foo.*bar). Multiline, prose asides and isolated .* or .+ in multiword text use smart cascade. Zero auto-regex hits on multiword text retry smart with notice. Use read for known source, LSP for semantics/refactors, inspect for structure.";
 
 // ── Factory ─────────────────────────────────────────────────────────
 

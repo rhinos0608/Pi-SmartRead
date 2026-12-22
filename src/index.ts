@@ -78,9 +78,6 @@ export default async function (pi: ExtensionAPI) {
   // BEFORE any tool can execute.
   bindEvidenceResolverSync(pi);
 
-  // ── File watcher: real-time FS change detection ──
-  startFileWatcher(state);
-
   // Language servers are long-lived; stop them on session_shutdown.
   registerShutdownHandler(pi, state);
 
@@ -90,7 +87,7 @@ export default async function (pi: ExtensionAPI) {
   pi.on("tool_call", (event: any) => handleToolCall(state, event));
 
   // 2. tool_result: ordered named transforms (undefined when unchanged).
-  pi.on("tool_result", (event: any): Promise<any> => handleToolResult(state, event));
+  pi.on("tool_result", (event: any, ctx): Promise<any> => handleToolResult(state, event, ctx?.cwd));
 
   // 3. context: apply stale markers (undefined when unchanged).
   pi.on("context", (event: any): any => handleContext(state, event));
@@ -123,7 +120,9 @@ export default async function (pi: ExtensionAPI) {
   // crashes startup. Compatibility: hosts before active-tool controls lack
   // these methods — no-op. Throwing pre-bind stubs must also no-op without
   // failing session-start.
-  pi.on("session_start", () => {
+  pi.on("session_start", (_event, ctx) => {
+    // In-process subagents have their own cwd; never watch the host checkout.
+    startFileWatcher(state, ctx?.cwd);
     try {
       if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
         pi.setActiveTools(pi.getActiveTools().filter((name) => name !== "ls"));

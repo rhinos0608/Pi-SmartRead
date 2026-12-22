@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { realpathSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { GUARD_HINT_DEEP_SEARCH } from "../../src/runtime/bash-context-guard.js";
 import { setupExtension, type IndexHarness } from "./index-fixture.js";
@@ -12,6 +13,28 @@ beforeEach(async () => {
 });
 
 describe("index extension result pipeline", () => {
+  it("tracks relative read and absolute mutation as the same file in a child cwd", async () => {
+    const child = realpathSync(mkdtempSync(resolve(tmpdir(), "smartread-child-")));
+    const ctx = { cwd: child };
+    try {
+      await harness.handlers.tool_result!({
+        toolName: "read", toolCallId: "child-read", input: { path: "file.txt" },
+        content: [{ type: "text", text: "before" }],
+      }, ctx);
+      await harness.handlers.tool_result!({
+        toolName: "write", toolCallId: "child-write", input: { path: resolve(child, "file.txt") },
+        content: [{ type: "text", text: "written" }],
+      }, ctx);
+      const result = harness.handlers.context!({
+        messages: [{ role: "toolResult", toolCallId: "child-read", toolName: "read",
+          content: [{ type: "text", text: "before" }] }],
+      });
+      expect(result.messages[0].content[0].text).toContain("Stale read context");
+    } finally {
+      rmSync(child, { recursive: true, force: true });
+    }
+  });
+
   it("uses only applied Protocol v4 mutation lifecycle details for changed paths", () => {
     const applied = {
       tool: "edit",

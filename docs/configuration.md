@@ -77,6 +77,7 @@ SmartRead ignores any `baseUrl` or `apiKey` fields in this file.
 
 | Variable                          | Effect                                              |
 | --------------------------------- | --------------------------------------------------- |
+| `PI_SMARTREAD_EMBEDDING_PROVIDER` | `local` (default), `http` (explicit opt-in), or `off`. Local is offline pinned EmbeddingGemma 2 q8, 768 dimensions. |
 | `PI_SMARTREAD_EMBEDDING_BASE_URL` | OpenAI-compatible embeddings endpoint. Falls back to `EMBEDDING_BASE_URL`. |
 | `PI_SMARTREAD_EMBEDDING_MODEL`    | Embedding model, used when the config file sets none. Falls back to `EMBEDDING_MODEL`. |
 | `PI_SMARTREAD_EMBEDDING_API_KEY`  | Key for the embeddings endpoint                     |
@@ -85,7 +86,7 @@ SmartRead ignores any `baseUrl` or `apiKey` fields in this file.
 | `PI_SMARTREAD_RERANKER_API_KEY`   | Key for the external reranker                       |
 | `PI_SMARTREAD_ALLOWED_ROOT`       | Limits automatic indexing and retrieval to one root. It does not restrict direct reads. Falls back to `CBM_ALLOWED_ROOT`. |
 
-Semantic search needs both an endpoint and a model. Plain HTTP is accepted
+Local semantic search needs provisioned `~/.pi/local-embeddings/embeddinggemma-2-q8` and native ONNX Runtime. HTTP requires both an endpoint and a model. Plain HTTP is accepted
 for `localhost`, private-network addresses and `.local` hosts. Any other
 endpoint must use HTTPS. If the external reranker fails, the structural
 reranker takes over.

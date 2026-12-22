@@ -20,6 +20,7 @@ import { resetSessionState } from "../../src/hook.js";
 // Capture the watcher onDirty callback so tests can drive invalidation
 // through the real activation wiring (not a graph-identity helper).
 const watcherCallbacks: Array<(paths: string[]) => void> = [];
+const watcherRoots: string[] = [];
 
 // Record getSharedContextGraph invocations to observe dirty consumption.
 const graphCalls: Array<{ root: string; dirty: boolean }> = [];
@@ -30,6 +31,7 @@ vi.mock("../../src/runtime/file-watcher.js", async (importOriginal) => {
     ...actual,
     startWatching: (_root: string, onDirty: (paths: string[]) => void) => {
       watcherCallbacks.push(onDirty);
+      watcherRoots.push(_root);
       return () => {};
     },
   };
@@ -65,6 +67,7 @@ beforeEach(async () => {
   writeFileSync(join(workdir, "src", "db.ts"), "export const db = {};\n", "utf8");
 
   watcherCallbacks.length = 0;
+  watcherRoots.length = 0;
   graphCalls.length = 0;
 
   resetSessionState();
@@ -212,8 +215,10 @@ describe("lifecycle activation (confirmed defects)", () => {
   });
 
   it("a watcher mutation rebuilds the shared graph; one graph-dependent call builds exactly once (not repeatedly)", async () => {
-    const { api, registered } = makeApi();
-    registerExtension(api);
+    const { api, registered, handlers } = makeApi();
+    await registerExtension(api);
+    await handlers.session_start!({}, { cwd: workdir });
+    expect(watcherRoots).toEqual([workdir]);
 
     const { ContextGraph } = await import("../../src/context-graph.js");
     const buildSpy = vi.spyOn(ContextGraph.prototype, "buildContextGraph");
@@ -243,8 +248,10 @@ describe("lifecycle activation (confirmed defects)", () => {
   });
 
   it("B1: a mutation during an in-flight build guarantees a graph rebuilt after the mutation (dirty not lost)", async () => {
-    const { api, registered } = makeApi();
-    registerExtension(api);
+    const { api, registered, handlers } = makeApi();
+    await registerExtension(api);
+    await handlers.session_start!({}, { cwd: workdir });
+    expect(watcherRoots).toEqual([workdir]);
 
     const { ContextGraph } = await import("../../src/context-graph.js");
     const realBuild = ContextGraph.prototype.buildContextGraph;

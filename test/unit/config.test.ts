@@ -9,6 +9,7 @@ const SAFE_CWD = "/tmp";
 
 describe("config: validateEmbeddingConfig", () => {
   beforeEach(() => {
+    process.env.PI_SMARTREAD_EMBEDDING_PROVIDER = "http";
     delete process.env.PI_SMARTREAD_EMBEDDING_BASE_URL;
     delete process.env.PI_SMARTREAD_EMBEDDING_MODEL;
     delete process.env.PI_SMARTREAD_EMBEDDING_API_KEY;
@@ -19,6 +20,16 @@ describe("config: validateEmbeddingConfig", () => {
     delete process.env.PI_SMARTREAD_MAX_CHUNKS;
     delete process.env.PI_SMARTREAD_RERANKER_BASE_URL;
     delete process.env.PI_SMARTREAD_RERANKER_API_KEY;
+  });
+
+  it("defaults to offline local Gemma2 even if legacy HTTP credentials remain", () => {
+    delete process.env.PI_SMARTREAD_EMBEDDING_PROVIDER;
+    process.env.PI_SMARTREAD_EMBEDDING_BASE_URL = "https://example.invalid";
+    process.env.PI_SMARTREAD_EMBEDDING_MODEL = "old";
+    const config = validateEmbeddingConfig(SAFE_CWD)!;
+    expect(config.baseUrl).toContain("onnx-local:");
+    expect(config.model).toContain("embeddinggemma-2-q8");
+    expect(config.apiKey).toBeUndefined();
   });
 
   it("returns null when baseUrl is missing", () => {

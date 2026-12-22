@@ -317,7 +317,7 @@ export function registerSessionHooks(pi: ExtensionAPI): void {
         }
         if (semanticRoot && embedConfig) {
           const semIdx = getOrCreateSemanticIndex(semanticRoot, { config: embedConfig });
-          semIdx.initialize().then(() => semIdx.updateIndex()).catch((error) => {
+          semIdx.initialize().then(() => embedConfig.baseUrl.startsWith("onnx-local:") ? undefined : semIdx.updateIndex()).catch((error) => {
             const message = error instanceof Error ? error.message : String(error);
             if (!/disposed during update/i.test(message)) {
               console.warn(`[Pi-SmartRead] semantic index warm-up unavailable: ${message}`);
@@ -652,15 +652,15 @@ const PathEntrySchema = Type.Object({
 // JSON Schema of type "object" and reject anyOf unions at the top level.
 // The three-selector XOR is enforced at runtime in execute() + rejectForeignKeys.
 const ReadSchema = Type.Object({
-  path: Type.Optional(Type.String({ description: "Known path to a single file (relative or absolute). Use with optional offset/limit." })),
+  path: Type.Optional(Type.String({ description: "Single relative/absolute file. Optional offset/limit." })),
   paths: Type.Optional(Type.Array(PathEntrySchema, { minItems: 1, maxItems: 100, description: "Multiple known files to read in the exact order listed (max 100)." })),
   stopOnError: Type.Optional(Type.Boolean({ description: "Stop on first error (paths mode; default false)." })),
-  symbol: Type.Optional(Type.String({ description: "Known qualified symbol name to resolve to file+line, then read surrounding source. For semantic navigation or relationship questions use LSP directly." })),
+  symbol: Type.Optional(Type.String({ description: "Qualified symbol to surrounding source. Use LSP for relationships." })),
   offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based start line. Single-file and symbol modes only." })),
   limit: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum number of lines. Single-file and symbol modes only." })),
 }, {
   additionalProperties: false,
-  description: "Read known source content only: { path, offset?, limit? } for one file, { paths, stopOnError? } for several known files, or { symbol, offset?, limit? } for a known symbol. Exactly one selector per call. Use grep to discover files/text and LSP for compiler-backed definitions, references, types, hierarchy, diagnostics, or refactor semantics.",
+  description: "Exactly one: known file path, paths[] or symbol. No intent search.",
 });
 
 type ReadInput = ReadParams;
@@ -810,7 +810,7 @@ export function createExtendedReadTool(opts?: WrapReadToolOptions): ToolDefiniti
   return {
     name: "read",
     label: "read",
-    description: "Read already-known source content with strong workspace evidence. Use { path, offset?, limit? } for one known file, { paths: [{ path, offset?, limit? }, ...], stopOnError? } for several known files, or { symbol, offset?, limit? } when you already know the qualified symbol and want surrounding source. This tool does not search by natural-language intent. Use grep to discover files/text, LSP for definitions/references/types/hierarchy/diagnostics/refactor semantics, and inspect for structural or architectural analysis of a known file/directory. Batch evidence covers complete file blocks actually rendered; partial or omitted blocks are not authorized. Large supported source files read without offset/limit may return a compact AST outline, so use offset/limit or symbol for a specific slice.",
+    description: "Read already-known source content with strong workspace evidence: known file, paths[] or qualified symbol. Large unsliced files may yield AST outlines. Use offset/limit or symbol for detail. Only complete rendered batch blocks grant strong edit evidence. Use grep to discover files/text, LSP for definitions/references, inspect for structure.",
     parameters: ReadSchema as unknown as Record<string, unknown>,
 
     async execute(

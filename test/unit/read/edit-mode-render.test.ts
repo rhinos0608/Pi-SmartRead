@@ -113,7 +113,7 @@ describe("edit-mode render: read-many batch path follows the mode", () => {
 });
 
 describe("edit-mode render: activation resolves the mode once", () => {
-  const ENV_KEYS = ["PI_EDIT_MODE", "SMART_EDIT_USE_HASHLINE_EDITING", "SMART_EDIT_HASHLINE_EXPERIMENTAL"];
+  const ENV_KEYS = ["PI_HASHLINE_ANCHORS", "PI_EDIT_MODE", "SMART_EDIT_USE_HASHLINE_EDITING", "SMART_EDIT_HASHLINE_EXPERIMENTAL"];
   let saved: Record<string, string | undefined>;
   beforeEach(() => {
     saved = {};
@@ -136,6 +136,14 @@ describe("edit-mode render: activation resolves the mode once", () => {
   it("honours PI_EDIT_MODE=hashline", () => {
     process.env.PI_EDIT_MODE = "hashline";
     expect(createActivationState().editMode).toBe("hashline");
+  });
+
+  it("shows hash anchors independently of the text edit dialect", () => {
+    process.env.PI_EDIT_MODE = "text";
+    process.env.PI_HASHLINE_ANCHORS = "1";
+    expect(createActivationState().editMode).toBe("hashline");
+    process.env.PI_HASHLINE_ANCHORS = "0";
+    expect(createActivationState().editMode).toBe("text");
   });
 
   it("honours PI_EDIT_MODE=text", () => {

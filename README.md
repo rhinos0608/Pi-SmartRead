@@ -606,10 +606,10 @@ then in each parent directory. Every field is optional.
 
 **Network endpoints and API keys come only from your environment.**
 SmartRead ignores `baseUrl` and API-key fields in the repository config,
-because you may not trust everyone who can edit a repository. To turn on
-semantic search:
+because you may not trust everyone who can edit a repository. Default semantic search uses local EmbeddingGemma 2 q8 through native ONNX Runtime in-process. Provision the pinned model at `~/.pi/local-embeddings/embeddinggemma-2-q8`; it loads on the first semantic request with no downloads at runtime. For opt-in HTTP:
 
 ```bash
+export PI_SMARTREAD_EMBEDDING_PROVIDER=http
 export PI_SMARTREAD_EMBEDDING_BASE_URL="http://localhost:11434/v1"
 export PI_SMARTREAD_EMBEDDING_MODEL="nomic-embed-text"
 export PI_SMARTREAD_EMBEDDING_API_KEY="..."   # if your endpoint needs one
@@ -656,9 +656,7 @@ clients get tool-routing guidance without the Pi prompt sections.
 
 ## Troubleshooting
 
-**Search says embeddings are unavailable.** Set both
-`PI_SMARTREAD_EMBEDDING_BASE_URL` and a model. Without them, search
-continues with lexical and structural ranking.
+**Search says embeddings are unavailable.** Check the local model files and optional transformers dependency, or explicitly select the HTTP provider and configure its endpoint/model. `PI_SMARTREAD_EMBEDDING_PROVIDER=off` disables dense embeddings.
 
 **A `baseUrl` in the repository config is ignored.** That is intended.
 Endpoints and keys come from the environment only.

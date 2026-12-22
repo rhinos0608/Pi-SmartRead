@@ -7,6 +7,7 @@
  * All best-effort catches and the watcher invalidation order match the
  * original src/index.ts activation path.
  */
+import { relative, resolve } from "node:path";
 import { resolveEditMode, type EditMode } from "@rhinos0608/pi-workspace-protocol";
 import { resetContextHygieneTracker } from "./runtime/context-hygiene.js";
 import { createDoomLoopState } from "./runtime/doom-loop.js";
@@ -39,9 +40,15 @@ export interface ActivationState {
   judgeSidecarDispose: (() => unknown) | null;
   /** Set true once the runtime grep tool is registered; read at event time. */
   grepRegisteredRef: { current: boolean };
-  /** Edit dialect resolved once at activation; threaded to all render code. */
+  /** Read anchor dialect resolved once at activation; threaded to all render code. */
   editMode: EditMode;
   affordanceSelectors: AffordanceSelectors;
+}
+
+/** Read display may use hashes independently of the mutation schema. */
+export function resolveReadAnchorMode(env: Record<string, string | undefined>): EditMode {
+  const anchors = ["1", "true", "yes", "on"].includes((env.PI_HASHLINE_ANCHORS ?? "").trim().toLowerCase());
+  return anchors ? "hashline" : resolveEditMode(env).mode;
 }
 
 export function createActivationState(): ActivationState {
@@ -58,7 +65,7 @@ export function createActivationState(): ActivationState {
     languageIntelligenceDispose: null,
     judgeSidecarDispose: null,
     grepRegisteredRef: { current: false },
-    editMode: resolveEditMode(process.env).mode,
+    editMode: resolveReadAnchorMode(process.env),
     affordanceSelectors: captureAffordanceSelectors(),
   };
 }
@@ -83,24 +90,27 @@ export function bindEvidenceResolverSync(pi: {
  * Start the file watcher. Invalidation order is authoritative:
  * fs-scan cache → semantic index → incremental index → shared graph.
  */
-export function startFileWatcher(state: ActivationState): void {
+export function startFileWatcher(state: ActivationState, cwd = process.cwd()): void {
+  state.watchState.stop?.();
+  state.watchState.stop = undefined;
   try {
-    state.watchState.stop = startWatching(process.cwd(), (dirtyPaths) => {
+    state.watchState.stop = startWatching(cwd, (dirtyPaths) => {
       for (const p of dirtyPaths) {
-        invalidateFsScanCache(p);
+        invalidateFsScanCache(resolve(cwd, p));
       }
       // WP-5: invalidate semantic index file states for affected paths
       try {
-        const semIdx = getSemanticIndex(process.cwd());
-        if (semIdx && typeof semIdx.markFilesStale === "function") {
-          semIdx.markFilesStale(dirtyPaths);
+        for (const p of dirtyPaths) {
+          const target = resolve(cwd, p);
+          const semIdx = getSemanticIndex(target);
+          if (semIdx) semIdx.markFilesStale([relative(semIdx.root, target)]);
         }
       } catch {
         /* semantic index may not exist */
       }
       // WP-5: invalidate incremental index cache entries
       try {
-        const incIdx = getIncrementalIndex(process.cwd());
+        const incIdx = getIncrementalIndex(cwd);
         incIdx.invalidate();
       } catch {
         /* incremental index may not exist */

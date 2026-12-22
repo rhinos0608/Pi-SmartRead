@@ -205,6 +205,7 @@ async function tryPersistentIndex(
   try {
     const { getSemanticIndex } = await import("../indexing/semantic-index-registry.js");
     const index = getSemanticIndex(cwd);
+    index?.warmLocalOnDemand?.();
     if (!index?.isAvailable()) return null;
     // Filter-before-limit: the index ranks its whole corpus, so requesting only
     // `count` rows then dropping out-of-scope hits starves in-scope results.

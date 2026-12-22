@@ -108,13 +108,13 @@ const InspectSchema = Type.Object(
     {
         mode: Type.Union([Type.Literal("file"), Type.Literal("directory"), Type.Literal("script")], {
             description:
-                "Structural/contextual inspect mode. Use file for one artifact, directory for repository architecture, or script for a dependent multi-hop read-only investigation. For compiler-backed semantic lookup/navigation use LSP instead.",
+                "file/directory require path. script requires read-only dependent investigation.",
         }),
         path: Type.Optional(Type.String({
-            description: "Known file or directory target. Required for file/directory; optional cwd anchor for script.",
+            description: "File/directory or optional script cwd.",
         })),
         analysis: Type.Optional(Type.Union([FileAnalysisSchema, DirectoryAnalysisSchema], {
-            description: "Aggregate structural analysis only: file signals/call graph/impact/dead-code/routes, or directory repo map/clusters/layers/boundaries. Do not use for definitions, references, hover, language-server symbols, or diagnostics; use LSP for those. Fields belonging to the other inspect mode are rejected at runtime.",
+            description: "Mode-specific only. Cross-mode fields rejected. Use LSP for exact symbols or diagnostics.",
         })),
         script: Type.Optional(
             Type.String({
@@ -126,7 +126,7 @@ const InspectSchema = Type.Object(
     {
         additionalProperties: false,
         description:
-            "Inspect known code structure and repository architecture. Modes: file (aggregate structural facts + quality signals), directory (repo map + architecture), script (bounded dependent multi-hop composition). Use LSP instead for exact compiler/language-server semantics such as definitions, references, hover, symbols, type/call hierarchy, diagnostics, completion, and refactor proposals.",
+            "Known structural targets only. Use LSP for semantic navigation.",
     },
 );
 
@@ -145,7 +145,7 @@ export interface InspectToolOptions {
     readonly affordances?: boolean;
 }
 
-const INSPECT_V4_DESCRIPTION = `Inspect aggregate code structure and repository architecture for already-known targets. Use { mode: "file", path, analysis? } for structural facts such as dependencies/dependents, call graph, impact, dead code, routes, diff mapping, and quality signals. Use { mode: "directory", path, analysis? } for repository maps, graph summaries, clusters, layers, service boundaries, hotspots, routes, and other architectural views. Use { mode: "script", script, path? } only for bounded dependent multi-hop investigations. Do not use inspect for exact compiler-backed semantic lookup or navigation. Use LSP for definitions, references, implementations, hover, document/workspace symbols, type/call hierarchy, diagnostics, completion/signature/inlay information, and refactor proposals. Use read when you simply need the contents of a known file.`;
+const INSPECT_V4_DESCRIPTION = `Aggregate structural facts for known targets: file mode for dependencies/dependents, calls, impact, dead code, routes, diff mapping, quality signals; directory mode for maps, graph summaries, clusters, layers, boundaries, hotspots, routes. Script mode only for bounded dependent multi-hop investigations. Use LSP for definitions, references and diagnostics; read for known source.`;
 
 const INSPECT_AFFORDANCE_DESCRIPTION = `${INSPECT_V4_DESCRIPTION} Opt-in task views provide isolated structural overviews, dependencies, architecture, change-review, and routes; gather adds bounded source corroboration. Results are discovery-only; read cited source for strong evidence.`;
 const InspectAffordanceSchema = Type.Object(
