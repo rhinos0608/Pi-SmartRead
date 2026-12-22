@@ -126,7 +126,9 @@ function prodItems(items: MethodRequestCandidate[]) {
     }));
 }
 
-/** Capture the EXACT bodies production `CloudJudge.judgeNouls` would send for these candidates. */
+/** Capture the EXACT bodies production `CloudJudge.judgeNouls` would send for these candidates.
+ * Pinned to M0: the builders reproduce the packed shape; D-80 dispatch would
+ * otherwise send M2 for the PPLX arm. */
 async function productionBodies(items: MethodRequestCandidate[]): Promise<string[]> {
     const bodies: string[] = [];
     const fetchFn: FetchFn = async (_url, init) => {
@@ -134,7 +136,7 @@ async function productionBodies(items: MethodRequestCandidate[]): Promise<string
         const answers = answersForBody(init);
         return jsonResponse({ model: SERVED, provider: "Test", answers, usage: { input_tokens: 1 } });
     };
-    const judge = new CloudJudge({ model: ARM, cache: null, fetchFn, sleepFn: async () => {} });
+    const judge = new CloudJudge({ model: ARM, cache: null, fetchFn, sleepFn: async () => {}, methodOverride: "M0" });
     await judge.judgeNouls({ shared: { query: QUERY }, items: prodItems(items) });
     return bodies;
 }

@@ -15,8 +15,8 @@
  * exits non-zero before any request. Cache is disabled, models are probed
  * strictly sequentially, and no application concurrency is changed.
  *
- * Auth: `PI_SMARTREAD_JUDGE_API_KEY` first, else the normal Pi SDK
- * `AuthStorage` OpenRouter credential (API-key only; OAuth-only stops with
+ * Auth: `PI_SMARTREAD_JUDGE_API_KEY` first, else the normal Pi auth store
+ * via `readStoredCredential` (API-key only; OAuth-only stops with
  * `oauth_only`), else `OPENROUTER_API_KEY`. Keys stay in memory, are sent
  * only to the pinned https OpenRouter decisions origin with redirects
  * refused, and never appear in diagnostics or artifacts. Missing
@@ -133,11 +133,11 @@ export type ProbeApiKey =
 
 /**
  * Normal Pi auth fallback (OpenRouter provider ONLY). Order: explicit
- * judge key, `OPENROUTER_API_KEY`, then the Pi SDK `AuthStorage`
- * OpenRouter credential via its exported API (default path, so
- * `PI_CODING_AGENT_DIR`/`HOME` resolution is preserved and nothing is
- * copied). OAuth-only storage stops with `oauth_only` — it is not a
- * substitute bearer for the Decisions API. Never throws for missing auth.
+ * judge key, `OPENROUTER_API_KEY`, then the Pi auth store via
+ * `readStoredCredential` (default path, so `PI_CODING_AGENT_DIR`/`HOME`
+ * resolution is preserved and nothing is copied). OAuth-only storage
+ * stops with `oauth_only` — it is not a substitute bearer for the
+ * Decisions API. Never throws for missing auth.
  */
 export async function resolveProbeApiKey(env: NodeJS.ProcessEnv = process.env): Promise<ProbeApiKey> {
     const explicit = env[JUDGE_KEY_ENV];
@@ -149,14 +149,11 @@ export async function resolveProbeApiKey(env: NodeJS.ProcessEnv = process.env): 
         return { ok: true, key: ambient, source: "env:OPENROUTER_API_KEY" };
     }
     try {
-        const { AuthStorage } = await import("@mariozechner/pi-coding-agent");
-        const store = AuthStorage.create();
-        const stored = store.get("openrouter");
+        const { readStoredCredential } = await import("@earendil-works/pi-coding-agent");
+        const stored = readStoredCredential("openrouter");
         if (stored?.type === "oauth") return { ok: false, reason: "oauth_only" };
-        const key = await store.getApiKey("openrouter", { includeFallback: false });
-        if (typeof key === "string" && key.trim() !== "") {
-            if (stored?.type !== "api_key") return { ok: false, reason: "oauth_only" };
-            return { ok: true, key, source: "pi-auth-store:openrouter" };
+        if (stored?.type === "api_key" && typeof stored.key === "string" && stored.key.trim() !== "") {
+            return { ok: true, key: stored.key, source: "pi-auth-store:openrouter" };
         }
     } catch {
         // SDK store unavailable; fall through to absent.
@@ -598,12 +595,15 @@ async function probeOneModel(
     const inner: FetchFn = fetchFn ?? ((fetch as unknown) as FetchFn);
     const captured: ProbeFetchCapture = {};
     const before = ledger.perModel.get(model) ?? 0;
+    // Comparability invariant: one identical packed (M0) shape across models.
+    // Pinned explicitly because D-80 model-id dispatch would send M2 for PPLX.
     const judge = new CloudJudge({
         apiKey,
         model,
         cache: null,
         fetchFn: capturingFetch(inner, captured, ledger, model, campaignRoot),
         sleepFn: noRetrySleep,
+        methodOverride: "M0",
     });
     const requestTimestamp = new Date().toISOString();
     const start = performance.now();

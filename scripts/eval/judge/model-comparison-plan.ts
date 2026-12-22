@@ -205,7 +205,8 @@ export async function deriveFullRunPlan(
         {
             let n = 0;
             const stub = capturingStub(() => { n += 1; });
-            const judge = new CloudJudge({ apiKey: "offline-plan", model, cache: null, fetchFn: stub, sleepFn: async () => { throw new Error("offline-plan: no retries"); } });
+            // Pinned to M0: the campaign plan measures the packed comparison shape.
+            const judge = new CloudJudge({ apiKey: "offline-plan", model, cache: null, fetchFn: stub, sleepFn: async () => { throw new Error("offline-plan: no retries"); }, methodOverride: "M0" });
             await judge.judgeNouls({ shared: { query: warmBuilt.query }, items: warmBuilt.items });
             warmupWire += n;
         }
@@ -218,7 +219,8 @@ export async function deriveFullRunPlan(
                 maxEstimatedTokensPerRequest = Math.max(maxEstimatedTokensPerRequest, obs.estimatedTokens);
                 observations.push({ groupKey, model, ...obs });
             });
-            const judge = new CloudJudge({ apiKey: "offline-plan", model, cache: null, fetchFn: stub, sleepFn: async () => { throw new Error("offline-plan: no retries"); } });
+            // Pinned to M0: the campaign plan measures the packed comparison shape.
+            const judge = new CloudJudge({ apiKey: "offline-plan", model, cache: null, fetchFn: stub, sleepFn: async () => { throw new Error("offline-plan: no retries"); }, methodOverride: "M0" });
             await judge.judgeNouls({ shared: { query }, items });
             groupWire += n;
             if (n > 1 && !groupsRequiringSplit.includes(groupKey)) groupsRequiringSplit.push(groupKey);

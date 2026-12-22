@@ -41,8 +41,8 @@ vi.mock("node:fs", async (importOriginal) => {
     };
 });
 
-vi.mock("@mariozechner/pi-coding-agent", () => ({
-    AuthStorage: { create: () => { throw new Error("no store in unit tests"); } },
+vi.mock("@earendil-works/pi-coding-agent", () => ({
+    readStoredCredential: () => { throw new Error("no store in unit tests"); },
 }));
 import {
     COMPARISON_MODELS,
