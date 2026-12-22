@@ -9,6 +9,7 @@ import {
 } from "../../../src/indexing/semantic-index.js";
 import { SqliteVecStore, type Chunk } from "../../../src/indexing/sqlite-vec-store.js";
 import type { EmbedRequest } from "../../../src/indexing/embedding.js";
+import { GEMMA2_ENDPOINT, GEMMA2_MODEL } from "../../../src/indexing/embedding-gemma2.js";
 
 class FakeStore {
   chunks = new Map<number, Chunk>();
@@ -256,6 +257,53 @@ describe("SemanticIndex", () => {
     const results = await index.search("database");
     expect(results.map((result) => result.filePath)).toContain("b.ts");
     index.dispose();
+  });
+
+  it("resumes an interrupted local build without re-embedding committed files", async () => {
+    const a = join(root, "a.ts"), b = join(root, "b.ts");
+    writeFileSync(a, "export const auth = true;\n");
+    writeFileSync(b, "export const database = true;\n");
+    const discoverFiles = (async () => ({ files: [a, b], diagnostics: {} as never })) as never;
+    const localConfig = { ...config, baseUrl: GEMMA2_ENDPOINT, model: GEMMA2_MODEL };
+    const abort = new AbortController();
+    const firstEmbed = vi.fn(async (req: EmbedRequest) => {
+      abort.abort();
+      return { vectors: req.inputs.map(input => vectorFor(input)) };
+    });
+    const first = new SemanticIndex(root, { config: localConfig, discoverFiles, fetchEmbeddings: firstEmbed });
+    await expect(first.updateIndex(abort.signal)).rejects.toThrow("Operation aborted");
+    expect(first.getStats()).toMatchObject({ ready: false, indexedFileCount: 1 });
+    first.dispose();
+    const secondEmbed = vi.fn(async (req: EmbedRequest) => ({ vectors: req.inputs.map(input => vectorFor(input)) }));
+    const second = new SemanticIndex(root, { config: localConfig, discoverFiles, fetchEmbeddings: secondEmbed });
+    await second.initialize();
+    expect(second.getStats()).toMatchObject({ ready: false, indexedFileCount: 1 });
+    await second.updateIndex();
+    expect(secondEmbed).toHaveBeenCalledTimes(1);
+    expect(secondEmbed.mock.calls[0]![0].inputTitles).toEqual(["b.ts"]);
+    expect(second.getStats()).toMatchObject({ ready: true, indexedFileCount: 2 });
+    second.dispose();
+  });
+
+  it("prevents two local index writers and allows the next one to resume", async () => {
+    writeFileSync(join(root, "a.ts"), "export const auth = true;\n");
+    const localConfig = { ...config, baseUrl: GEMMA2_ENDPOINT, model: GEMMA2_MODEL };
+    let entered!: () => void, release!: () => void;
+    const starting = new Promise<void>(r => { entered = r; });
+    const hold = new Promise<void>(r => { release = r; });
+    const first = new SemanticIndex(root, { config: localConfig, discoverFiles: discover as never, fetchEmbeddings: async req => {
+      entered(); await hold; return { vectors: req.inputs.map(input => vectorFor(input)) };
+    } });
+    const secondEmbed = vi.fn(async (req: EmbedRequest) => ({ vectors: req.inputs.map(input => vectorFor(input)) }));
+    const second = new SemanticIndex(root, { config: localConfig, discoverFiles: discover as never, fetchEmbeddings: secondEmbed });
+    const pending = first.updateIndex();
+    await starting;
+    await expect(second.updateIndex()).rejects.toThrow("another Pi session");
+    release(); await pending; first.dispose();
+    await second.updateIndex();
+    expect(secondEmbed).not.toHaveBeenCalled();
+    expect(second.isAvailable()).toBe(true);
+    second.dispose();
   });
 
   it("dimension reset starts a fresh failure epoch", async () => {

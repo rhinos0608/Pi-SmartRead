@@ -1,9 +1,12 @@
 import { GEMMA2_ENDPOINT } from "./embedding-gemma2.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
+  openSync,
+  closeSync,
   mkdirSync,
   readdirSync,
+  renameSync,
   readFileSync,
   rmSync,
   statSync,
@@ -212,6 +215,8 @@ export class SemanticIndex {
   private ready = false;
   private initialized = false;
   private localWarmRequested = false;
+  private localWriterOwned = false;
+  private localWarmTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
   private updatePromise: Promise<void> | null = null;
   private lastError: string | undefined;
@@ -247,7 +252,16 @@ export class SemanticIndex {
   warmLocalOnDemand(): void {
     if (this.config?.baseUrl !== GEMMA2_ENDPOINT || this.localWarmRequested) return;
     this.localWarmRequested = true;
-    void this.initialize().then(() => this.updateIndex()).catch(() => { this.localWarmRequested = false; });
+    // Do not start a cold corpus rebuild in the initiating search's turn.
+    this.localWarmTimer = setTimeout(() => {
+      this.localWarmTimer = undefined;
+      if (this.disposed) return;
+      void this.initialize().then(() => this.updateIndex()).catch(() => undefined).finally(() => {
+        // Retry a failed or interrupted build on a later search.
+        if (!this.metadata.completed) this.localWarmRequested = false;
+      });
+    }, 500);
+    this.localWarmTimer.unref?.();
   }
 
   async initialize(): Promise<void> {
@@ -257,9 +271,12 @@ export class SemanticIndex {
     if (!this.config) return;
 
     this.metadata = this.readMetadata();
-    if (!this.metadata.completed) return;
+    const local = this.config.baseUrl === GEMMA2_ENDPOINT;
+    // A local build may take many minutes. Reopen its committed partial
+    // checkpoint, but do not use it for retrieval before completion.
+    if (!this.metadata.completed && !local) return;
     if (this.metadata.dimension === null) {
-      this.ready = true; // Successfully built empty corpus.
+      this.ready = this.metadata.completed; // Successfully built empty corpus only.
       return;
     }
     // F4: opening the on-disk DB can create -wal/-shm siblings, so only a
@@ -277,7 +294,7 @@ export class SemanticIndex {
         this.metadata = emptyMetadata(this.fingerprint);
         return;
       }
-      this.ready = true;
+      this.ready = this.metadata.completed;
       // F5: the current fingerprint's index just opened successfully.
       this.gcStaleIndexFiles();
     } catch {
@@ -308,15 +325,74 @@ export class SemanticIndex {
     if (!this.initialized) await this.initialize();
     if (this.updatePromise) return this.updatePromise;
 
-    this.updatePromise = this.performUpdate(signal).finally(() => {
+    this.updatePromise = this.withLocalUpdateLock(signal).finally(() => {
       this.updatePromise = null;
     });
     return this.updatePromise;
   }
 
+  /** A single writer per persisted local fingerprint across Pi processes. */
+  private async withLocalUpdateLock(signal?: AbortSignal): Promise<void> {
+    if (!this.persist || this.config?.baseUrl !== GEMMA2_ENDPOINT) return this.performUpdate(signal);
+    const path = this.metadataPath + ".lock";
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    let fd: number | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { fd = openSync(path, "wx", 0o600); break; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        let stale = false;
+        try {
+          const owner = Number(readFileSync(path, "utf-8"));
+          if (Number.isSafeInteger(owner) && owner > 0) {
+            try { process.kill(owner, 0); }
+            catch (e) { stale = (e as NodeJS.ErrnoException).code === "ESRCH"; }
+          }
+          else stale = Date.now() - statSync(path).mtimeMs > 60_000;
+        } catch { /* lock is being created or has already gone */ }
+        if (!stale) throw new SemanticUnavailableError("Local index is being built by another Pi session");
+        try { rmSync(path, { force: true }); } catch { /* retry exclusive open */ }
+      }
+    }
+    if (fd === undefined) throw new SemanticUnavailableError("Local index writer lock unavailable");
+    try {
+      writeFileSync(fd, String(process.pid));
+      this.localWriterOwned = true;
+      // Another process may have completed more of the build since this
+      // instance initialized. Reopen its latest committed checkpoint.
+      if (JSON.stringify(this.readMetadata()) !== JSON.stringify(this.metadata)) {
+        this.store?.close();
+        this.store = null;
+        this.initialized = false;
+        await this.initialize();
+      }
+      // A pending external edit must still invalidate its file after a
+      // newer checkpoint has been loaded from another writer.
+      for (const file of this.pendingStalePaths) {
+        this.store?.deleteByFilePath(file);
+        delete this.metadata.files[file];
+        this.metadata.completed = false;
+      }
+      this.pendingStalePaths.clear();
+      // A crash can leave committed DB rows ahead of its metadata. Such rows
+      // are not trusted until the file is re-embedded.
+      if (this.store && !this.metadata.completed) {
+        const orphaned = new Set(this.store.getAllChunks().map(c => c.filePath).filter(p => !this.metadata.files[p]));
+        for (const file of orphaned) this.store.deleteByFilePath(file);
+      }
+      return await this.performUpdate(signal);
+    } finally {
+      this.localWriterOwned = false;
+      closeSync(fd);
+      try { rmSync(path, { force: true }); } catch { /* stale PID recovered on restart */ }
+    }
+  }
+
   private async performUpdate(signal?: AbortSignal): Promise<void> {
     const discovery = await this.discover(this.root, "text", this.maxFiles, signal);
     const current = new Map<string, FileState>();
+    const local = this.config?.baseUrl === GEMMA2_ENDPOINT;
+    let lastYield = Date.now();
 
     for (const absolutePath of discovery.files) {
       if (this.disposed) throw new SemanticUnavailableError("Semantic index was disposed during update");
@@ -341,9 +417,24 @@ export class SemanticIndex {
         ? previous.hash
         : sha256(readFileSync(absolutePath));
       current.set(rel, { hash, mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, ino: stat.ino });
+      if (local && Date.now() - lastYield >= 20) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        lastYield = Date.now();
+      }
     }
 
     const nextFiles: Record<string, FileState> = { ...this.metadata.files };
+    // Persist only committed rows. If the process exits after replacing rows
+    // but before their checkpoint, the affected file is safely re-embedded.
+    let lastCheckpoint = 0;
+    const checkpoint = () => {
+      if (!local || Date.now() - lastCheckpoint < 1000) return;
+      const files = { ...nextFiles };
+      for (const path of this.pendingStalePaths) delete files[path];
+      this.metadata = { version: METADATA_VERSION, fingerprint: this.fingerprint, dimension: this.metadata.dimension, completed: false, files };
+      this.writeMetadata();
+      lastCheckpoint = Date.now();
+    };
     for (const previousPath of Object.keys(this.metadata.files)) {
       if (current.has(previousPath)) continue;
       this.store?.deleteByFilePath(previousPath);
@@ -355,6 +446,12 @@ export class SemanticIndex {
       .map(([path]) => path);
     const fullRebuild = !this.store && current.size > 0;
     if (fullRebuild) queue = [...current.keys()];
+    if (local && queue.length > 0) {
+      this.ready = false;
+      checkpoint();
+      // Save the first committed file even when inference is very fast.
+      lastCheckpoint = 0;
+    }
 
     let cursor = 0;
     let failedCount = 0;
@@ -379,6 +476,7 @@ export class SemanticIndex {
         if (chunkResult.chunks.length === 0) {
           this.store?.deleteByFilePath(relPath);
           nextFiles[relPath] = state;
+          checkpoint();
           continue;
         }
 
@@ -409,6 +507,8 @@ export class SemanticIndex {
           // dimension and are all retried below; they must not poison completion.
           failedCount = 0;
           this.lastError = undefined;
+          lastCheckpoint = 0;
+          checkpoint();
           continue;
         }
         if (!this.store) {
@@ -439,11 +539,14 @@ export class SemanticIndex {
         }));
         this.store.replaceFileChunks(relPath, chunks);
         nextFiles[relPath] = state;
+        checkpoint();
       } catch (error) {
         // Keep previous rows/state on failure. Missing state guarantees retry next startup.
         failedCount += 1;
         this.lastError = error instanceof Error ? error.message : String(error);
       }
+      // Give foreground tools/terminal I/O a scheduling turn between files.
+      if (local) await new Promise<void>(resolve => setImmediate(resolve));
     }
 
     if (this.disposed) throw new SemanticUnavailableError("Semantic index was disposed during update");
@@ -592,14 +695,19 @@ export class SemanticIndex {
   markFilesStale(relPaths: string[]): void {
     if (this.disposed) return;
     if (relPaths.length === 0) return;
+    const otherLocalWriter = this.persist && this.config?.baseUrl === GEMMA2_ENDPOINT &&
+      !this.localWriterOwned && existsSync(this.metadataPath + ".lock");
     for (const relPath of relPaths) {
       this.pendingStalePaths.add(relPath);
-      this.store?.deleteByFilePath(relPath);
+      // Never mutate another session's in-progress checkpoint. Retain local
+      // invalidations until we acquire the writer lock.
+      if (!otherLocalWriter) this.store?.deleteByFilePath(relPath);
       delete this.metadata.files[relPath];
     }
     this.metadata.completed = false;
-    this.writeMetadata();
-    this.ready = false;  // Ensure ready follows completed
+    if (!otherLocalWriter) this.writeMetadata();
+    this.ready = false;
+    if (!this.updatePromise) this.localWarmRequested = false;  // Ensure ready follows completed
   }
 
   /**
@@ -616,6 +724,8 @@ export class SemanticIndex {
 
   dispose(): void {
     this.disposed = true;
+    if (this.localWarmTimer) clearTimeout(this.localWarmTimer);
+    this.localWarmTimer = undefined;
     this.initialized = false;
     this.ready = false;
     this.updatePromise = null;
@@ -653,7 +763,13 @@ export class SemanticIndex {
     if (!this.persist) return;
     try {
       mkdirSync(dirname(this.metadataPath), { recursive: true, mode: 0o700 });
-      writeFileSync(this.metadataPath, JSON.stringify(this.metadata, null, 2), { mode: 0o600 });
+      const temporary = this.metadataPath + "." + randomUUID() + ".tmp";
+      try {
+        writeFileSync(temporary, JSON.stringify(this.metadata, null, 2), { mode: 0o600 });
+        renameSync(temporary, this.metadataPath);
+      } finally {
+        try { rmSync(temporary, { force: true }); } catch { /* advisory cache */ }
+      }
     } catch {
       // Cache persistence is advisory; live index remains usable.
     }

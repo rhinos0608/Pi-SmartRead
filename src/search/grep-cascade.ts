@@ -459,7 +459,6 @@ export async function runSmartCascade(
     );
     if (!semanticIndex?.isAvailable()) {
         // Smart cascade only: plain literal/regex paths never initialize dense inference.
-        if (exactResult.hits.length === 0) semanticIndex?.warmLocalOnDemand?.();
         degradation.push({ backend: "semantic", code: "index_unavailable" });
         recordDegradation("index_unavailable", "semantic");
         const noIndex = await runNoIndexCascade({
@@ -467,6 +466,8 @@ export async function runSmartCascade(
             scopedFile, fileGlob, opts, allowExactShortCircuit, root,
             degradation, exactHits: exactResult.hits,
         });
+        // Answer with lexical/BM25 first; schedule the cold index afterwards.
+        if (exactResult.hits.length === 0) semanticIndex?.warmLocalOnDemand?.();
         return { ...noIndex, unitMode, rankingKnobs: noIndex.rankingKnobs };
     }
 

@@ -33,7 +33,6 @@ All keys are optional:
 
 ```json
 {
-  "model": "nomic-embed-text",
   "chunkSizeChars": 4096,
   "chunkOverlapChars": 512,
   "maxChunksPerFile": 12,
@@ -41,7 +40,7 @@ All keys are optional:
   "rerankEnabled": false,
   "hydeEnabled": false,
   "externalReranker": { "model": "rerank-english-v3.0", "timeoutMs": 10000, "maxDocuments": 20 },
-  "search": { "enrich": { "code": { "callers": true, "resolution": true, "symbols": true } } },
+  "search": { "enrich": { "code": { "callers": true, "symbols": true } } },
   "gitContext": {
     "enabled": true,
     "startupLogLimit": 30,
@@ -61,13 +60,13 @@ The `gitContext` and `experimental` values shown are the defaults.
 
 | Key                   | Effect                                                         |
 | --------------------- | -------------------------------------------------------------- |
-| `model`               | Embedding model. Takes precedence over `PI_SMARTREAD_EMBEDDING_MODEL`. |
+| `model`               | Optional HTTP embedding model; takes precedence over `PI_SMARTREAD_EMBEDDING_MODEL` only in HTTP mode. Omit for local EmbeddingGemma 2. |
 | `chunkSizeChars`, `chunkOverlapChars`, `maxChunksPerFile` | How files are split for embedding |
 | `probeEnabled`        | Symbol-based query probing                                     |
 | `rerankEnabled`       | Rerank after fusion. Uses the external reranker if one is configured, otherwise a structural reranker. |
 | `hydeEnabled`         | Expands queries with HyDE (hypothetical document embeddings)   |
 | `externalReranker`    | Model, timeout and batch size for the external reranker. Its endpoint comes from the environment. |
-| `search.enrich.code`  | When code-search enrichment runs, chooses whether to add callers, resolution info and symbol tags. Each defaults to `true`. |
+| `search.enrich.code`  | Enables structural code-search enrichment unless both `callers` and `symbols` are false. Both default to true. |
 | `gitContext`          | Commit history, co-change analysis and git notes in read footers and startup context |
 | `experimental`        | Turns on `graph_mutate`, the git-notes tools, and bash misuse hints |
 
@@ -79,14 +78,14 @@ SmartRead ignores any `baseUrl` or `apiKey` fields in this file.
 | --------------------------------- | --------------------------------------------------- |
 | `PI_SMARTREAD_EMBEDDING_PROVIDER` | `local` (default), `http` (explicit opt-in), or `off`. Local is offline pinned EmbeddingGemma 2 q8, 768 dimensions. |
 | `PI_SMARTREAD_EMBEDDING_BASE_URL` | OpenAI-compatible embeddings endpoint. Falls back to `EMBEDDING_BASE_URL`. |
-| `PI_SMARTREAD_EMBEDDING_MODEL`    | Embedding model, used when the config file sets none. Falls back to `EMBEDDING_MODEL`. |
+| `PI_SMARTREAD_EMBEDDING_MODEL`    | HTTP embedding model, used when the config file sets none. Falls back to `EMBEDDING_MODEL`. Ignored by the local provider. |
 | `PI_SMARTREAD_EMBEDDING_API_KEY`  | Key for the embeddings endpoint                     |
 | `PI_SMARTREAD_CHUNK_SIZE`, `PI_SMARTREAD_CHUNK_OVERLAP`, `PI_SMARTREAD_MAX_CHUNKS` | Chunking, used when the config file sets none |
 | `PI_SMARTREAD_RERANKER_BASE_URL`  | External reranker endpoint. Its presence enables the reranker. |
 | `PI_SMARTREAD_RERANKER_API_KEY`   | Key for the external reranker                       |
 | `PI_SMARTREAD_ALLOWED_ROOT`       | Limits automatic indexing and retrieval to one root. It does not restrict direct reads. Falls back to `CBM_ALLOWED_ROOT`. |
 
-Local semantic search needs provisioned `~/.pi/local-embeddings/embeddinggemma-2-q8` and native ONNX Runtime. HTTP requires both an endpoint and a model. Plain HTTP is accepted
+Local semantic search uses the pinned EmbeddingGemma 2 Q8 code-retrieval model (768-dimensional unit vectors), provisioned at `~/.pi/local-embeddings/embeddinggemma-2-q8`, with native ONNX Runtime in a dedicated thread inside Pi (one shared session with Atlas). Padded inference batches are limited to 2,048 tokens; long individual inputs retain the 2,048-token cap. Cold index builds run after the initiating grep, yield between files, and checkpoint completed files for restart. A per-fingerprint writer lock prevents duplicate local index builds across Pi sessions. Until the index is complete, lexical/BM25 search remains available. It ignores the repository `model` and all HTTP embedding endpoint/key/model variables, and uses a separate local index namespace. HTTP requires explicit `PI_SMARTREAD_EMBEDDING_PROVIDER=http`, an endpoint and a model. Plain HTTP is accepted
 for `localhost`, private-network addresses and `.local` hosts. Any other
 endpoint must use HTTPS. If the external reranker fails, the structural
 reranker takes over.

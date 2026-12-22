@@ -1,5 +1,4 @@
 {
-  "model": "text-embedding-embeddinggemma-300m",
   "probeEnabled": true,
   "rerankEnabled": true,
   "hydeEnabled": true,
@@ -20,18 +19,8 @@
   },
   "search": {
     "enrich": {
-      "default": {
-        "callers": true,
-        "resolution": true,
-        "symbols": true
-      },
-      "resolve": {
-        "callers": true
-      },
-      "symbols": {
-        "resolution": true
-      },
       "code": {
+        "callers": true,
         "symbols": true
       }
     }

@@ -8,7 +8,7 @@ Pi-SmartRead is a TypeScript/ESM Pi extension plus standalone MCP server. It own
 
 ## Canonical commands
 
-Use **npm**. `package-lock.json` is the canonical lockfile and CI runs Node 20.
+Use **npm**. `package-lock.json` is the canonical lockfile and CI runs Node 22 (>=22.19.0, matching `@earendil-works/pi-coding-agent` engines).
 
 | Task | Command |
 |---|---|
@@ -114,12 +114,12 @@ Repository config is `pi-smartread.config.json`, discovered upward from cwd.
 
 Network destinations and credentials are user-environment trust decisions:
 
-- Embeddings endpoint: `PI_SMARTREAD_EMBEDDING_BASE_URL`; key: `PI_SMARTREAD_EMBEDDING_API_KEY`.
+- Default embeddings: in-process pinned EmbeddingGemma 2 Q8 (768 dimensions), no network endpoint. HTTP is opt-in via `PI_SMARTREAD_EMBEDDING_PROVIDER=http`; endpoint: `PI_SMARTREAD_EMBEDDING_BASE_URL`; key: `PI_SMARTREAD_EMBEDDING_API_KEY`.
 - External reranker endpoint: `PI_SMARTREAD_RERANKER_BASE_URL`; key: `PI_SMARTREAD_RERANKER_API_KEY`.
 - Repo-level `baseUrl` / API-key fields must not become trusted network configuration.
 - Judge mode/model/endpoint overrides are user environment or user-level settings only; Pi cloud credentials come from the auth store and attach only to OpenRouter. von binds to `127.0.0.1` with overflow refused; installation requires UI confirmation.
 
-Non-network knobs such as model names, chunk sizes, HyDE/rerank flags, reranker model/timeouts, git context, search enrichment, and experimental flags may come from the config file.
+Non-network knobs such as HTTP model names, chunk sizes, HyDE/rerank flags, reranker model/timeouts, git context, search enrichment, and experimental flags may come from the config file.
 
 ## Generated/runtime state
 
