@@ -51,8 +51,8 @@ const PINS = {
     rs: "RS5",
     candidates: ["clangd", "clangd-19"],
     versionArgs: ["--version"],
-    pinned: "19.1.1",
-    install: "sudo apt-get install -y clangd-19 (pin 19.1.1)",
+    pinned: "19.1.7",
+    install: "sudo apt-get install -y clangd-19 (pin 19.1.7)",
     testFile: "test/integration/lsp/real-server-clangd.test.ts",
   },
 };

@@ -13,7 +13,7 @@
  * `(forward + reverse) / 2` per candidate. Unknown models fail safe to M0.
  */
 import { JudgeCache, JUDGE_CACHE_CANONICAL_REF, judgeCacheKey } from "./judge-cache.js";
-import { judgeMethodForModel } from "./judge-method.js";
+import { judgeMethodForModel, type JudgeMethod } from "./judge-method.js";
 import { postSystemOneDecisions, type FetchFn, type SleepFn, type SystemOneResponse } from "./systemone-client.js";
 import type {
     Judge,
@@ -39,6 +39,10 @@ export interface CloudJudgeOptions {
     cache?: JudgeCache | null;
     fetchFn?: FetchFn;
     sleepFn?: SleepFn;
+    /** Pins the request shape regardless of model-id dispatch (D-80). For
+     * comparability probes that require one identical shape across models;
+     * production callers leave it unset. */
+    methodOverride?: JudgeMethod;
 }
 
 export interface CloudJudgePendingEntry {
@@ -91,6 +95,7 @@ export class CloudJudge implements Judge {
     private readonly cache: JudgeCache | null;
     private readonly fetchFn?: FetchFn;
     private readonly sleepFn?: SleepFn;
+    private readonly methodOverride?: JudgeMethod;
 
     constructor(opts: CloudJudgeOptions = {}) {
         const baseUrl = opts.baseUrl ?? CLOUD_JUDGE_DEFAULT_BASE_URL;
@@ -100,6 +105,7 @@ export class CloudJudge implements Judge {
         this.cache = opts.cache === null ? null : (opts.cache ?? (opts.cacheDir ? new JudgeCache(opts.cacheDir) : null));
         this.fetchFn = opts.fetchFn;
         this.sleepFn = opts.sleepFn;
+        this.methodOverride = opts.methodOverride;
     }
 
     async judgeNouls(input: JudgeNoulInput, signal?: AbortSignal): Promise<JudgeNoulResult> {
@@ -111,8 +117,9 @@ export class CloudJudge implements Judge {
         // Per-model methods (D-80): M0 keeps the packed behavior; M1/M2
         // reuse the same client, token-budget packing, and failure
         // semantics; only the request shape, score aggregation, and the
-        // cache-key method component differ.
-        const method = judgeMethodForModel(this.info.model);
+        // cache-key method component differ. An explicit methodOverride
+        // wins for comparability probes; unset means model-id dispatch.
+        const method = this.methodOverride ?? judgeMethodForModel(this.info.model);
 
         // Cache pass: build per-item questions with the cloud state ref so
         // instructions reference the right path (`units.<id>`).

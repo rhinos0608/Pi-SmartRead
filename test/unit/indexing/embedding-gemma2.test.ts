@@ -10,7 +10,7 @@ import { runSemanticChannel } from "../../../src/search/deep-search-semantic.js"
 it.runIf(process.env.RUN_GEMMA2_TESTS === "1")("runs real local semantic retrieval and uses distinct index identity with network blocked", async () => {
   const root = mkdtempSync(join(tmpdir(), "smartread-gemma2-"));
   const token = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network blocked"));
-  const symbol = Symbol.for("pi.local-embeddings.embeddinggemma2.v1");
+  const symbol = Symbol.for("pi.local-embeddings.embeddinggemma2.worker.v2");
   const store = globalThis as any;
   vi.stubEnv("PI_SMARTREAD_EMBEDDING_PROVIDER", "local");
   vi.stubEnv("PI_SMARTREAD_EMBEDDING_BASE_URL", "https://example.invalid");

@@ -595,7 +595,6 @@ then in each parent directory. Every field is optional.
 
 ```json
 {
-  "model": "nomic-embed-text",
   "chunkSizeChars": 4096,
   "rerankEnabled": false,
   "hydeEnabled": false,
@@ -606,7 +605,7 @@ then in each parent directory. Every field is optional.
 
 **Network endpoints and API keys come only from your environment.**
 SmartRead ignores `baseUrl` and API-key fields in the repository config,
-because you may not trust everyone who can edit a repository. Default semantic search uses local EmbeddingGemma 2 q8 through native ONNX Runtime in-process. Provision the pinned model at `~/.pi/local-embeddings/embeddinggemma-2-q8`; it loads on the first semantic request with no downloads at runtime. For opt-in HTTP:
+because you may not trust everyone who can edit a repository. Default semantic search uses local EmbeddingGemma 2 q8 through native ONNX Runtime in-process. Provision the pinned model at `~/.pi/local-embeddings/embeddinggemma-2-q8`; it loads on the first semantic request with no downloads at runtime. Native inference runs in a worker thread inside Pi, and cold indexing checkpoints progress so interrupted sessions can resume without rebuilding everything. No repository model field is needed for the local default. The optional repository `model` field applies only to HTTP and overrides the HTTP model environment variable. For opt-in HTTP:
 
 ```bash
 export PI_SMARTREAD_EMBEDDING_PROVIDER=http
@@ -713,7 +712,7 @@ npm test
 | Real language-server tests   | `PI_SMARTREAD_LSP_CONFORMANCE=1 npx vitest run test/integration/lsp` |
 | SmartRead↔SmartEdit integration | `PI_SMARTREAD_SMARTEDIT_INTEGRATION=1 PI_SMARTEDIT_DIR=/path/to/Pi-SmartEdit npx vitest run test/integration/smartedit-workspace-edit.test.ts` |
 
-CI runs lint, typecheck and the full suite on Node 20, on Ubuntu, macOS
+CI runs lint, typecheck and the full suite on Node 22, on Ubuntu, macOS
 and Windows. A second Linux workflow runs the real-server conformance
 suite against Pyright, gopls, rust-analyzer and clangd, and fails if any
 test is skipped.
