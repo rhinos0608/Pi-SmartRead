@@ -45,6 +45,10 @@
   "engines": {
     "node": ">=22.19.0"
   },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.21"
+  },
   "files": [
     "src/**/*.ts",
     "src/queries/**/*.scm",
@@ -93,11 +97,11 @@
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^24.5.2",
-    "@typescript-eslint/parser": "^8.59.1",
+    "@typescript-eslint/parser": "^8.77.0",
     "eslint": "^10.3.0",
     "tsx": "^4.23.13",
     "typescript": "^5.9.2",
-    "typescript-eslint": "^8.59.1",
+    "typescript-eslint": "^8.77.0",
     "vitest": "^4.1.11",
     "@earendil-works/pi-coding-agent": "^1.5.2"
   },
