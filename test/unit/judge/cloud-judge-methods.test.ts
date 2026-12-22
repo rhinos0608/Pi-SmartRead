@@ -204,3 +204,57 @@ describe("CloudJudge per-model failure semantics (D-80)", () => {
             .rejects.toMatchObject({ code: "aborted" });
     });
 });
+
+describe("CloudJudge methodOverride (comparability probes)", () => {
+    it("pins an M2-dispatch model to the single packed M0 shape", async () => {
+        const fetchFn = vi.fn(async (_url: string, init?: RequestInit) => {
+            const body = JSON.parse(init!.body as string) as { questions: Record<string, unknown> };
+            const answers: Record<string, number> = {};
+            for (const k of Object.keys(body.questions)) answers[k] = 0.6;
+            return okJson({ answers, usage: { input_tokens: 10 } });
+        });
+        const judge = new CloudJudge({
+            model: PPLX, apiKey: "k", cache: null, fetchFn,
+            sleepFn: async () => {}, methodOverride: "M0",
+        });
+        const res = await judge.judgeNouls({ shared: { query: "q" }, items: [item("a", "x"), item("b", "y")] });
+        expect(fetchFn).toHaveBeenCalledTimes(1);
+        const body = JSON.parse(fetchFn.mock.calls[0]![1]!.body as string) as {
+            state: { units: Record<string, unknown> }; questions: Record<string, unknown>;
+        };
+        expect(Object.keys(body.state.units)).toEqual(["a", "b"]);
+        expect(res.p.get("a")).toBe(0.6);
+        expect(res.p.get("b")).toBe(0.6);
+    });
+
+    it("pins an M0-dispatch model to the singleton M1 shape", async () => {
+        const seen: Array<string[]> = [];
+        const fetchFn = vi.fn(async (_url: string, init?: RequestInit) => {
+            const body = JSON.parse(init!.body as string) as { questions: Record<string, unknown> };
+            seen.push(Object.keys(body.questions));
+            const answers: Record<string, number> = {};
+            for (const k of Object.keys(body.questions)) answers[k] = 0.4;
+            return okJson({ answers, usage: {} });
+        });
+        const judge = new CloudJudge({
+            model: JEV, apiKey: "k", cache: null, fetchFn,
+            sleepFn: async () => {}, methodOverride: "M1",
+        });
+        await judge.judgeNouls({ shared: { query: "q" }, items: [item("a", "x"), item("b", "y")] });
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+        expect(seen).toEqual([["a"], ["b"]]);
+    });
+
+    it("unset override keeps model-id dispatch", async () => {
+        const fetchFn = vi.fn(async (_url: string, init?: RequestInit) => {
+            const body = JSON.parse(init!.body as string) as { questions: Record<string, unknown> };
+            const answers: Record<string, number> = {};
+            for (const k of Object.keys(body.questions)) answers[k] = 0.5;
+            return okJson({ answers, usage: {} });
+        });
+        const judge = new CloudJudge({ model: PPLX, apiKey: "k", cache: null, fetchFn, sleepFn: async () => {} });
+        await judge.judgeNouls({ shared: { query: "q" }, items: [item("a", "x")] });
+        // M2 forward + reverse = 2 requests without an override.
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+    });
+});
