@@ -29,7 +29,7 @@ import {
 import { isMethodWireRecord, type MethodId, type MethodWireRecord } from "./method-comparison-contract.js";
 import type { MethodSleepFn } from "./method-comparison-executor.js";
 import { loadVerifiedConfirmCorpus, isVerifiedConfirmCorpusRoster, type ConfirmCorpusRoster } from "./method-confirm-fixture.js";
-import { defaultCampaignRoot, seedCampaignLedger } from "./model-comparison-budget.js";
+import { defaultCampaignRoot, seedCampaignLedger, assertPosixLedgerPlatform } from "./model-comparison-budget.js";
 import { COMPARISON_MODELS, JUDGE_KEY_ENV } from "./model-comparison.js";
 import { COMPARISON_SERVED_MODEL_ALLOWLIST, type ComparisonModelId } from "./model-comparison-types.js";
 
@@ -347,6 +347,9 @@ function writeResult(path: string, result: unknown): void {
 }
 
 export async function executeConfirmPlan(plan: BuiltConfirmPlan, out: string, transport: FetchFn, campaignRoot = defaultCampaignRoot(), afterRecordPersisted?: () => void, sleep?: MethodSleepFn): Promise<void> {
+    // Fail closed before any durability IO: directory fsync and exclusive-lock
+    // semantics are unverified on Windows (EPERM there), so refuse up front.
+    assertPosixLedgerPlatform();
     ensureOutputDirectory(out);
     const paths = resultPaths(out);
     const lockFd = openSync(paths.lock, "wx", 0o600);

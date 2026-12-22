@@ -88,7 +88,7 @@ vi.mock("node:fs", async (importOriginal) => {
         writeFileSync: ((...args: unknown[]) => {
             const flags = (globalThis as unknown as { __snapFlags: typeof SNAP_FLAGS }).__snapFlags;
             const p = String(args[0]);
-            if (p.endsWith("/.snapshot-commit") && flags.failMarkerWrite) throw new Error("injected marker failure");
+            if (/(^|[\\/])\.snapshot-commit$/.test(p) && flags.failMarkerWrite) throw new Error("injected marker failure");
             return (actual.writeFileSync as (...a: unknown[]) => unknown)(...args);
         }) as typeof actual.writeFileSync,
         rmSync: ((...args: unknown[]) => {
@@ -354,7 +354,9 @@ describe("preflight record validator (raw metadata edge cases)", () => {
 });
 
 describe("positive materialization preserves executables and odd names", () => {
-    it("materializes executable files and tab/newline names", () => {
+    // Windows cannot represent newline in file names, so the odd-name
+    // materialization contract is POSIX-only here.
+    it.skipIf(process.platform === "win32")("materializes executable files and tab/newline names", () => {
         const { root } = freshRoot();
         ensureOwnedStateRoot(root);
         const { work, bare } = localWorkRepo();
@@ -989,7 +991,9 @@ describe("owner decision 2026-10-08: safe in-tree symlinks and gitlinks", () => 
         expect(existsSync(snapshotDirUnder(root, id))).toBe(false);
     });
 
-    it("gold listing parity with legacy on a repo containing symlinks", () => {
+    // Symlink creation/stat traversal is EPERM on stock Windows runners
+    // (no developer mode); legacy-vs-owned link parity is POSIX-only here.
+    it.skipIf(process.platform === "win32")("gold listing parity with legacy on a repo containing symlinks", () => {
         const { root } = freshRoot();
         ensureOwnedStateRoot(root);
         const { work, bare } = localWorkRepo();

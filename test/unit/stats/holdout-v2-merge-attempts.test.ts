@@ -112,7 +112,10 @@ describe("mergeAttemptReports", () => {
         const dir = tempDir();
         const output = join(dir, "merged.json");
         merge([report()], output);
-        expect(statSync(output).mode & 0o777).toBe(0o600);
+        // 0600 is a POSIX-only guarantee; Windows stat reports 0o666.
+        if (process.platform !== "win32") {
+            expect(statSync(output).mode & 0o777).toBe(0o600);
+        }
         expect(JSON.parse(readFileSync(output, "utf8")).outcomes).toHaveLength(4);
         expect(() => merge([report()], output)).toThrow(/refusing to overwrite/);
     });

@@ -103,13 +103,13 @@ describe("RepoMap — scan scope vs state-root cache", () => {
 
     const rootMap = await new RepoMap(repo).getRepoMap({ forceRefresh: true });
     // Root scan sees the file relative to the repo root.
-    expect(rootMap.map).toContain("src/lsp/foo.ts");
+    expect(rootMap.map).toContain(join("src", "lsp", "foo.ts"));
 
     const subMap = await new RepoMap(join(repo, "src", "lsp")).getRepoMap({ forceRefresh: true });
     // Same absolute file, other scanDir: must NOT inherit the root scan's
     // relFname from the shared cache dir.
     expect(subMap.map).toContain("foo.ts");
-    expect(subMap.map).not.toContain("src/lsp/foo.ts");
+    expect(subMap.map).not.toContain(join("src", "lsp", "foo.ts"));
   });
 
   it("keeps cache keys correct across scanDirs sharing one state root (subdir scan then root scan)", async () => {
@@ -117,10 +117,10 @@ describe("RepoMap — scan scope vs state-root cache", () => {
 
     const subMap = await new RepoMap(join(repo, "src", "lsp")).getRepoMap({ forceRefresh: true });
     expect(subMap.map).toContain("foo.ts");
-    expect(subMap.map).not.toContain("src/lsp/foo.ts");
+    expect(subMap.map).not.toContain(join("src", "lsp", "foo.ts"));
 
     const rootMap = await new RepoMap(repo).getRepoMap({ forceRefresh: true });
-    expect(rootMap.map).toContain("src/lsp/foo.ts");
+    expect(rootMap.map).toContain(join("src", "lsp", "foo.ts"));
   });
 });
 

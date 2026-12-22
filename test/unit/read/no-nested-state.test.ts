@@ -22,6 +22,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -83,6 +84,21 @@ function snapshotState(base: string): string[] {
 
 function makeMockContext(cwd: string): ExtensionContext {
   return { cwd } as unknown as ExtensionContext;
+}
+
+// On Windows the same directory can surface as its 8.3 short name
+// (RUNNER~1) or its long name (runneradmin) depending on how it was
+// resolved; compare directory identity via dev/ino, not string equality.
+function sameDir(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (process.platform !== "win32") return false;
+  try {
+    const sa = statSync(a);
+    const sb = statSync(b);
+    return sa.dev === sb.dev && sa.ino === sb.ino;
+  } catch {
+    return false;
+  }
 }
 
 function makeMockAPI(): {
@@ -224,7 +240,7 @@ describe("session roots route through resolveStateRoot", () => {
     try {
       await startSession(nestedCwd);
 
-      expect(warmupCalls.roots).toContain(gitproj);
+      expect(warmupCalls.roots.some((root) => sameDir(root, gitproj))).toBe(true);
       expect(warmupCalls.roots.some((root) => root.includes("fixtures"))).toBe(false);
       // No nested state may have appeared while starting the session.
       expect(snapshotState(path.join(gitproj, "pkg"))).toEqual([]);
@@ -238,7 +254,8 @@ describe("session roots route through resolveStateRoot", () => {
 
   it("effectiveSemanticRoot defaults to the canonical state root and keeps allowed-root clamping", () => {
     // Default (no explicit project root): nested marker → git top level.
-    expect(effectiveSemanticRoot(nestedCwd)).toBe(gitproj);
+    const defaultRoot = effectiveSemanticRoot(nestedCwd);
+    expect(defaultRoot !== null && sameDir(defaultRoot, gitproj)).toBe(true);
     // No canonical state root at all → no automatic semantic indexing.
     expect(effectiveSemanticRoot(plaindir)).toBeNull();
 
