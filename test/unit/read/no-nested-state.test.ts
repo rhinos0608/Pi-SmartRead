@@ -261,9 +261,14 @@ describe("session roots route through resolveStateRoot", () => {
 
     const savedAllowed = process.env.PI_SMARTREAD_ALLOWED_ROOT;
     try {
-      // Allowed root inside the project clamps the index root.
-      process.env.PI_SMARTREAD_ALLOWED_ROOT = path.join(gitproj, "pkg");
-      expect(effectiveSemanticRoot(path.join(gitproj, "src"))).toBe(path.join(gitproj, "pkg"));
+      // Allowed root inside the project clamps the index root. The product
+      // canonicalizes the allowed root, which surfaces Windows long-path names;
+      // compare directory identity instead of string equality.
+      const pkgRoot = path.join(gitproj, "pkg");
+      mkdirSync(pkgRoot, { recursive: true });
+      process.env.PI_SMARTREAD_ALLOWED_ROOT = pkgRoot;
+      const clamped = effectiveSemanticRoot(path.join(gitproj, "src"));
+      expect(clamped !== null && sameDir(clamped, pkgRoot)).toBe(true);
 
       // Disjoint allowed root → null (unchanged pre-existing semantics).
       process.env.PI_SMARTREAD_ALLOWED_ROOT = nongitproj;
