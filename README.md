@@ -623,6 +623,10 @@ Besides its tools, the extension hooks into the Pi session:
 
 ## Configuration
 
+On macOS, Pi sessions watching the same workspace share one recursive native watcher over a user-private Unix socket. If the owner exits, another session takes over. Native watch failures fall back to shared polling every 15 seconds. If socket sharing is unavailable, each session watches locally. Other platforms keep polling by default.
+
+Set `FILE_WATCHER_MODE=polling` for independent polling or `FILE_WATCHER_MODE=recursive` for independent native events. `FILE_WATCHER_POLL_INTERVAL_MS` overrides the polling interval. Restart or reload Pi to apply watcher changes.
+
 SmartRead looks for `pi-smartread.config.json` in the current directory,
 then in each parent directory. Every field is optional.
 

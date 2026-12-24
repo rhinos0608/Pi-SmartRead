@@ -143,7 +143,7 @@ describe("file-watcher", () => {
   });
 
   describe("chokidar mode contract", () => {
-    it("uses descriptor-safe polling by default instead of native watcher handles", () => {
+    it("uses no native handles for explicit polling", () => {
       process.env.NODE_ENV = "development";
       delete process.env.VITEST;
       const onDirty = vi.fn();
@@ -151,7 +151,7 @@ describe("file-watcher", () => {
       mockModuleRequire.mockReturnValue({ watch: chokidarWatch });
       mockWatch.mockReturnValue({ close: mockClose });
 
-      const stop = startWatching("/test/root", onDirty);
+      const stop = startWatching("/test/root", onDirty, { mode: "polling" });
 
       expect(mockWatch).not.toHaveBeenCalled();
       expect(chokidarWatch).not.toHaveBeenCalled();
@@ -434,11 +434,11 @@ describe("file-watcher", () => {
       }
     });
 
-    it("detects external additions, edits, and deletions with the default polling watcher", () => {
+    it("detects external additions, edits, and deletions with the explicit polling watcher", () => {
       const onDirty = vi.fn();
       const changedPath = path.join(tmpRoot, "external-change.ts");
       fs.writeFileSync(changedPath, "export const changed = false;\n");
-      const stop = startWatching(tmpRoot, onDirty);
+      const stop = startWatching(tmpRoot, onDirty, { mode: "polling" });
 
       fs.writeFileSync(changedPath, "export const changed = true and longer;\n");
       vi.advanceTimersByTime(1_000);

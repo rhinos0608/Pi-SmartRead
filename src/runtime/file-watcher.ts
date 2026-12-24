@@ -1,9 +1,8 @@
 /**
  * File Watcher — debounced, descriptor-safe change detection.
  *
- * Uses stat-based polling by default, so external workspace changes always
- * invalidate stale retrieval state without consuming OS watch handles. Native
- * and chokidar watching remain opt-ins for environments with ample headroom.
+ * macOS shares recursive native events across Pi sessions. Other platforms
+ * default to descriptor-safe polling.
  *
  * The watcher only detects changes and reports dirty paths.
  * Re-indexing is lazy — triggered by the next query, not by this module.
@@ -13,6 +12,7 @@
  * enabled through `FILE_WATCHER_MODE=non-recursive` or WatcherOptions.
  */
 
+import { sharedWatch } from "./shared-watch.js";
 import { watch, type FSWatcher } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
@@ -132,8 +132,8 @@ export interface WatcherOptions {
   debounceMs?: number;
   /** Maximum watcher count before degradation. Default: 16 */
   maxWatcherCount?: number;
-  /** Force a specific mode. Default: descriptor-safe polling. */
-  mode?: "polling" | "chokidar" | "recursive" | "non-recursive" | "none";
+  /** Force a specific mode. Default: shared native on macOS, polling elsewhere. */
+  mode?: "shared" | "polling" | "chokidar" | "recursive" | "non-recursive" | "none";
 }
 
 // ── Chokidar detection ─────────────────────────────────────────────────────
@@ -363,6 +363,12 @@ export function startWatching(
     return () => {};
   }
 
+  if (mode === "shared") {
+    const subscribe = (publish: typeof onDirty) =>
+      startRecursiveWatch(resolvedRoot, publish, debounceMs, maxWatcherCount, true);
+    return process.platform === "darwin" ? sharedWatch(resolvedRoot, onDirty, subscribe) : subscribe(onDirty);
+  }
+
   if (mode === "polling") {
     return startPollingWatch(resolvedRoot, onDirty);
   }
@@ -391,30 +397,26 @@ export function startWatching(
   return startNonRecursiveWatch(resolvedRoot, onDirty, debounceMs, maxWatcherCount);
 }
 
-/**
- * Polling is the default because semantic results must become stale when agents
- * or users edit outside SmartRead. Invalid values also resolve to polling so a
- * typo never disables freshness tracking.
- */
 function watcherModeFromEnvironment(): WatcherOptions["mode"] {
   const configured = process.env["FILE_WATCHER_MODE"];
-  if (configured === "none" || configured === "polling" || configured === "chokidar" || configured === "recursive" || configured === "non-recursive") {
+  if (configured === "shared" || configured === "none" || configured === "polling" || configured === "chokidar" || configured === "recursive" || configured === "non-recursive") {
     return configured;
   }
-  return "polling";
+  return process.platform === "darwin" ? "shared" : "polling";
 }
 
-// ── Polling mode (default) ─────────────────────────────────────────────────
+// ── Polling mode ─────────────────────────────────────────────────
 
 function startPollingWatch(
   root: string,
   onDirty: (paths: string[]) => void,
+  defaultInterval = 1000,
 ): () => void {
   const scan = (): Map<string, string> => scanFileState(root);
   let previous = scan();
   const intervalMs = Number.isFinite(POLL_INTERVAL_MS) && POLL_INTERVAL_MS > 0
-    ? POLL_INTERVAL_MS
-    : 1000;
+    ? (process.env.FILE_WATCHER_POLL_INTERVAL_MS ? POLL_INTERVAL_MS : defaultInterval)
+    : defaultInterval;
 
   const timer = setInterval(() => {
     const next = scan();
@@ -497,10 +499,19 @@ function startRecursiveWatch(
   onDirty: (paths: string[]) => void,
   debounceMs: number,
   maxWatcherCount: number,
+  shared = false,
 ): () => void {
   let pendingPaths = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   const watchers: FSWatcher[] = [];
+
+  let polling: (() => void) | undefined;
+  let closed = false;
+  function fallback() {
+    if (closed || polling) return;
+    for (const watcher of watchers) watcher.close();
+    polling = startPollingWatch(root, onDirty, 15000);
+  }
 
   const flush = () => {
     timer = null;
@@ -512,10 +523,15 @@ function startRecursiveWatch(
   };
 
   const handler = (_event: string, filename: string | null) => {
-    if (filename === null || ignoreEvent(root, join(root, filename))) return;
+    if (filename === null) {
+      if (shared) fallback();
+      return;
+    }
+    if (ignoreEvent(root, join(root, filename))) return;
     const rel = filename;
     pendingPaths.add(rel);
-    // True debounce: reset timer on every new event
+    // Bound delivery latency during continuous writes across shared clients.
+    if (shared && timer !== null) return;
     if (timer !== null) {
       clearTimeout(timer);
     }
@@ -524,9 +540,13 @@ function startRecursiveWatch(
 
   try {
     const watcher = watch(root, { recursive: true }, handler);
-    guardNativeWatcher(watcher, root);
+    if (shared) {
+      watcher.unref();
+      watcher.on("error", fallback);
+    } else guardNativeWatcher(watcher, root);
     watchers.push(watcher);
   } catch (err) {
+    if (shared) return startPollingWatch(root, onDirty, 15000);
     console.warn(
       `[file-watcher] Failed to start recursive watcher on ${root}: ${(err as Error).message} — falling back to non-recursive`,
     );
@@ -534,6 +554,8 @@ function startRecursiveWatch(
   }
 
   return () => {
+    closed = true;
+    polling?.();
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;

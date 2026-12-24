@@ -79,6 +79,7 @@ describe("file-watcher real ESM chokidar load", () => {
     writeFileSync(join(fixtureRoot, "package.json"), JSON.stringify({ type: "module" }));
     cpSync(join(ROOT, "node_modules/ignore"), join(fixtureRoot, "node_modules/ignore"), { recursive: true, dereference: true });
     copyFileSync(join(ROOT, "src/runtime/file-watcher.ts"), join(sourceDir, "file-watcher.ts"));
+    copyFileSync(join(ROOT, "src/runtime/shared-watch.ts"), join(sourceDir, "shared-watch.ts"));
     writeFileSync(
       join(chokidarDir, "package.json"),
       JSON.stringify({ name: "chokidar", version: "0.0.0", main: "index.cjs" }),
