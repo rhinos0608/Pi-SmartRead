@@ -128,12 +128,6 @@ async function runActionWithLease<T>(server: LSPConnection, key: string, mgr: LS
     : withBudget(settledAction, opts.timeoutMs, opts.signal);
 }
 
-async function runOnce<T>(root: string, mgr: LSPManager, langId: string, sessionOpts: Record<string, unknown>, action: (server: LSPConnection, mgr: LSPManager) => Promise<T>, opts?: WithServerOptions): Promise<T | null> {
-  const lease = await acquireSessionForOperation(root, langId, sessionOpts, opts);
-  if (!lease) return null;
-  return runActionWithLease(lease.conn, lease.key, mgr, action, opts);
-}
-
 export async function withServer<T>(
   root: string,
   langId: string,
@@ -143,12 +137,17 @@ export async function withServer<T>(
   if (opts?.signal?.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
   const mgr = cachedManager(root);
   const sessionOpts = toSessionOpts(opts);
+  const runOnce = async (): Promise<T | null> => {
+    const lease = await acquireSessionForOperation(root, langId, sessionOpts, opts);
+    if (!lease) return null;
+    return runActionWithLease(lease.conn, lease.key, mgr, action, opts);
+  };
   // Exactly-once retry: dead-connection + idempotent observational context only.
   try {
-    return await runOnce(root, mgr, langId, sessionOpts, action, opts);
+    return await runOnce();
   } catch (e) {
     if (!isDeadConnectionError(e) || !isIdempotentRetry(opts)) throw e;
-    return runOnce(root, mgr, langId, sessionOpts, action, opts);
+    return runOnce();
   }
 }
 
