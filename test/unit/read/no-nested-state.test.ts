@@ -25,6 +25,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -33,6 +34,8 @@ import { buildFileContextLines } from "../../../src/read/file-context.js";
 import { projectWorkspaceForFile } from "../../../src/workspace/workspace-scope.js";
 import { effectiveSemanticRoot } from "../../../src/indexing/semantic-index-registry.js";
 import { registerSessionHooks, resetSessionState } from "../../../src/hook.js";
+import { resetSharedContextGraph } from "../../../src/graph/shared-context-graph.js";
+import { shutdownAllManagers, resetLSPBridge } from "../../../src/lsp/lsp-bridge.js";
 
 // Capture the warm-up root the session hook hands to the registry without
 // running a real semantic index (network) in tests.
@@ -169,9 +172,17 @@ beforeAll(() => {
   writeFileSync(path.join(plaindir, "file.ts"), "export const plain = 1;\n");
 });
 
-afterAll(() => {
-  rmSync(tmp, { recursive: true, force: true });
-});
+afterAll(async () => {
+  // Reads can leave a shared language server alive in the fixture workspace.
+  // Run the same teardown as the extension before removing its directories.
+  resetSessionState();
+  resetSharedContextGraph();
+  await shutdownAllManagers();
+  resetLSPBridge();
+  // Windows may retain transient process/file handles after shutdown. Async
+  // retries let close events run; a persistent lock still fails the suite.
+  await rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}, 20_000);
 
 beforeEach(() => {
   resetSessionState();
