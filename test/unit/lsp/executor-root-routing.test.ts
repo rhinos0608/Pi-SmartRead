@@ -478,3 +478,22 @@ it("routes historical Pi source types without treating all .txt files as CMake",
     expect(detectLanguageFromExtension(join(cwd, file)), file).toBe(language);
   }
 });
+
+describe("external installed package routing", () => {
+  it.each(["pi", "@scope/pi"])("routes absolute JS hover to %s and preserves explicit scope", async name => {
+    const cwd = tempRoot("lsp-home-");
+    const pkg = join(tempRoot("lsp-global-"), "node_modules", name);
+    mkdirSync(join(pkg, "dist"), { recursive: true });
+    const path = join(pkg, "dist", "index.js");
+    writeFileSync(path, "export const value = 1;");
+    const args = { cwd, path, operation: "hover", languageId: "javascript",
+      extra: { position: { line: 0, character: 14 } } };
+    expect((await runDocumentSymbols(args)).managerRoots).toEqual([cwd]);
+    writeFileSync(join(pkg, "package.json"), "{}");
+    expect((await runDocumentSymbols(args)).managerRoots).toEqual([pkg]);
+    expect((await runDocumentSymbols({ ...args, workspace: cwd })).managerRoots).toEqual([cwd]);
+    const acquire = vi.fn(async () => null);
+    await executeLspOperation({ operation: "hover", path, position: { line: 0, character: 14 } }, { cwd, acquire });
+    expect(acquire).toHaveBeenCalledWith(pkg, "javascript", expect.objectContaining({ knownFilePath: path, allowInstall: false }));
+  });
+});

@@ -5,7 +5,7 @@
  * normalize → envelope. No model-facing tool registration here.
  * Read-only use of manager/normalizer/broker/tracker/contract/registry.
  */
-import { readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -203,7 +203,22 @@ function canonicalizeExistingPrefix(input: string): string {
   }
 }
 
+// An explicit installed file can identify its own npm package without
+// widening the session to the whole global node_modules tree.
+function installedPackageRoot(file: string): string | undefined {
+  const parts = file.split(sep);
+  const index = parts.lastIndexOf("node_modules");
+  if (index < 0) return;
+  const end = index + (parts[index + 1]?.startsWith("@") ? 3 : 2);
+  if (end >= parts.length) return;
+  const root = parts.slice(0, end).join(sep);
+  try {
+    if (lstatSync(file).isFile() && lstatSync(join(root, "package.json")).isFile()) return root;
+  } catch { /* Missing files retain normal session routing. */ }
+}
+
 interface EffectiveRequestScope {
+  readonly installedFile?: string;
   readonly root: string;
   readonly path: string | undefined;
 }
@@ -213,13 +228,14 @@ interface EffectiveRequestScope {
  * With no explicit workspace, path-bearing read-only Rust operations may
  * retarget to a nested Cargo root. TypeScript/JavaScript operations may
  * retarget to a nested package/project root, or the containing directory for
- * standalone files. Paths must stay inside the session root.
+ * standalone files. Only explicitly named installed JS/TS package files may route externally.
  */
 function resolveEffectiveRequestScope(args: {
   readonly baseRoot: string;
   readonly resolvedPath: string | undefined;
   readonly languageId: string | null;
   readonly operation: StrictOperation;
+  readonly absoluteInput: boolean;
   readonly explicitWorkspace: boolean;
 }): EffectiveRequestScope {
   const { baseRoot, resolvedPath, languageId, operation, explicitWorkspace } = args;
@@ -230,6 +246,10 @@ function resolveEffectiveRequestScope(args: {
   const canonicalSessionRoot = canonicalizeExistingPrefix(baseRoot);
   const canonicalPath = canonicalizeExistingPrefix(resolvedPath);
   if (!isPathWithin(canonicalSessionRoot, canonicalPath)) {
+    if (typescriptRoute && args.absoluteInput && resolvedPath === canonicalPath) {
+      const pkg = installedPackageRoot(canonicalPath);
+      if (pkg) return { root: pkg, path: canonicalPath, installedFile: canonicalPath };
+    }
     return { root: baseRoot, path: resolvedPath };
   }
   const detected = findProjectRootWithin(canonicalPath, canonicalSessionRoot);
@@ -720,6 +740,7 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
     resolvedPath,
     languageId: resolvedLanguageId,
     operation: parsed.operation,
+    absoluteInput: !!parsed.path && isAbsolute(parsed.path) && !parsed.path.split(/[\\/]/).includes(".."),
     explicitWorkspace: parsed.workspace !== undefined,
   });
   const root = scope.root;
@@ -796,7 +817,7 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
   const knownFilePath = canonicalSessionRoot !== null && canonicalKnownFilePath !== null
     && isPathWithin(canonicalSessionRoot, canonicalKnownFilePath)
     ? canonicalKnownFilePath
-    : undefined;
+    : scope.installedFile;
   const sessionOpts: Record<string, unknown> = {
     purpose: "request",
     allowInstall: false,
