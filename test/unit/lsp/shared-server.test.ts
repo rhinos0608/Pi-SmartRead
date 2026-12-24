@@ -21,6 +21,7 @@ process.stdin.setEncoding("utf8").on("data", chunk => {
     const {id, method, params} = JSON.parse(buf.slice(start,end));
     buf = buf.slice(end);
     if (method === "initialize") send({ id, result: { capabilities: { textDocumentSync: 1 } } });
+    if (method === "shutdown") send({ id, result: null });
     if (method === "exit") process.exit();
     if (method === "textDocument/didOpen" || method === "textDocument/didChange") {
       const doc = params.textDocument;
@@ -37,17 +38,37 @@ process.stdin.setEncoding("utf8").on("data", chunk => {
       send({id:11,method:"client/unregisterCapability",params:{unregisterations:[stale]}});
       send({id,result:true});
     }
-    if (method === "state") send({id,result:{pid:process.pid,text,opens,cancelled}});
+    if (method === "state") send({id,result:{pid:process.pid,brokerPid:process.ppid,text,opens,cancelled}});
     if (method === "delay") setTimeout(() => send({id,result:cancelled.includes(id) ? "cancelled" : params}),150);
   }
 });
 `;
+
+type FixtureState = { pid: number; brokerPid: number; text: string; opens: number; cancelled: number[] };
+function fixtureState(client: LSPConnection, seen: Set<number>): Promise<FixtureState> {
+  return (client.request("state", {}) as Promise<FixtureState>).then(state => {
+    seen.add(state.pid);
+    seen.add(state.brokerPid);
+    return state;
+  });
+}
+
+async function retireFixtures(root: string, seen: Set<number>) {
+  // The broker deliberately stays alive for 1.5 seconds after its final
+  // socket closes. Its cwd (and the server cwd) pins the workspace directory
+  // on Windows. Wait for those exact processes, not a blanket sleep or kill.
+  await vi.waitFor(() => {
+    for (const pid of seen) expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+  }, { timeout: 6000 });
+  rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
 
 it("shares disk snapshots, routes colliding IDs and splits before edits", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-shared-")));
   const file = join(root, "main.txt");
   writeFileSync(file, "disk");
   const a = new LSPConnection(), b = new LSPConnection();
+  const seen = new Set<number>();
   vi.stubEnv("PI_LSP_SHARED", "1");
   try {
     await Promise.all([a,b].map(c => c.start(process.execPath, ["-e", fixture], root, { sharingKey: root })));
@@ -55,7 +76,7 @@ it("shares disk snapshots, routes colliding IDs and splits before edits", async 
     await vi.waitFor(() => expect(a.getDiagnostics(file)[0]?.message).toBe("disk"));
     await b.openFile(file);
     await vi.waitFor(() => expect(b.getDiagnostics(file)[0]?.message).toBe("disk"));
-    const state = (c:LSPConnection) => c.request("state", {}) as Promise<{pid:number,text:string,cancelled:number[]}>;
+    const state = (c:LSPConnection) => fixtureState(c, seen);
     const initial = await state(a);
     expect(await state(b)).toEqual(initial);
     expect(initial).toMatchObject({ opens:1, text:"disk" });
@@ -77,9 +98,9 @@ it("shares disk snapshots, routes colliding IDs and splits before edits", async 
   } finally {
     await Promise.all([a.shutdown(),b.shutdown()]);
     vi.unstubAllEnvs();
-    rmSync(root,{recursive:true,force:true});
+    await retireFixtures(root, seen);
   }
-});
+}, 15000);
 
 it("keeps a survivor live and isolates an unsaved first open and a different configuration", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-lsp-owner-")));
@@ -88,7 +109,8 @@ it("keeps a survivor live and isolates an unsaved first open and a different con
   const first = new LSPConnection(), survivor = new LSPConnection();
   const dirty = new LSPConnection(), different = new LSPConnection();
   const clients = [first, survivor, dirty, different];
-  const state = (c: LSPConnection) => c.request("state", {}) as Promise<{ pid: number, text: string }>;
+  const seen = new Set<number>();
+  const state = (c: LSPConnection) => fixtureState(c, seen);
   vi.stubEnv("PI_LSP_SHARED", "1");
   try {
     for (const c of clients) {
@@ -107,29 +129,50 @@ it("keeps a survivor live and isolates an unsaved first open and a different con
   } finally {
     await Promise.all(clients.map(c => c.shutdown()));
     vi.unstubAllEnvs();
-    rmSync(root, { recursive: true, force: true });
+    await retireFixtures(root, seen);
   }
-});
+}, 15000);
 
 it("replays only active registrations after reloads and releases the last server", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-lsp-reload-")));
   const first = new LSPConnection(), late = new LSPConnection();
+  const seen = new Set<number>();
   vi.stubEnv("PI_LSP_SHARED", "1");
   try {
     await first.start(process.execPath, ["-e", fixture], root, { sharingKey: root });
     for (let n = 0; n < 20; n++) await first.request("reload", {});
     const frames = vi.spyOn(late as unknown as { handleServerRequest(msg: unknown): void }, "handleServerRequest");
     await late.start(process.execPath, ["-e", fixture], root, { sharingKey: root });
-    const { pid } = await late.request("state", {}) as { pid: number };
+    const { pid } = await fixtureState(late, seen);
     expect(frames).toHaveBeenCalledTimes(1);
     expect(late.getCapabilityRegistry()?.liveDynamicFeatures()).toEqual(new Set(["hover"]));
     await first.shutdown();
     expect(await late.request("state", {})).toMatchObject({ pid });
     await late.shutdown();
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" })), { timeout: 5000 });
   } finally {
     await Promise.all([first.shutdown(), late.shutdown()]);
     vi.unstubAllEnvs();
-    rmSync(root, { recursive: true, force: true });
+    await retireFixtures(root, seen);
   }
-});
+}, 15000);
+
+
+it("releases the broker and forcibly retires a backend that ignores shutdown", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-lsp-stubborn-")));
+  const client = new LSPConnection();
+  const seen = new Set<number>();
+  vi.stubEnv("PI_LSP_SHARED", "1");
+  try {
+    const ignoresShutdown = fixture.replace(
+      'if (method === "shutdown") send({ id, result: null });',
+      'if (method === "shutdown") {}',
+    );
+    await client.start(process.execPath, ["-e", ignoresShutdown], root, { sharingKey: root });
+    await fixtureState(client, seen);
+  } finally {
+    await client.shutdown();
+    vi.unstubAllEnvs();
+    await retireFixtures(root, seen);
+  }
+}, 15000);

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { LSPConnection } from "../../../src/lsp/lsp-connection.js";
 import * as runtime from "../../../src/language-intelligence/language-intelligence-runtime.js";
 import { LSPManager, acquireLease, acquireSession, cachedManager, evictManagerForRoot, invalidateSession, releaseLease, sessionStore, _clearSessionStore, shutdownAllManagers } from "../../../src/lsp/lsp-manager.js";
 
-const root = "/tmp/pi-smartread-session-singleflight";
+const root = join(tmpdir(), "pi-smartread-session-singleflight");
 
 afterEach(async () => {
   await shutdownAllManagers();
@@ -269,7 +271,7 @@ describe("session startup single-flight", () => {
     vi.spyOn(LSPConnection.prototype, "start").mockResolvedValue(undefined);
     const manager = cachedManager(knownRoot);
 
-    const server = await manager.getServer("typescript", { allowInstall: false, knownFilePath: `${knownRoot}/src/entry.mts` });
+    const server = await manager.getServer("typescript", { allowInstall: false, knownFilePath: join(knownRoot, "src", "entry.mts") });
 
     expect(server?.languageIds).toEqual(expect.arrayContaining(["typescript", "javascript"]));
   });

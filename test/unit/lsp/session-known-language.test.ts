@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { LSPConnection } from "../../../src/lsp/lsp-connection.js";
 import { LSPManager, _clearSessionStore, sessionStore } from "../../../src/lsp/lsp-manager.js";
 import * as runtime from "../../../src/language-intelligence/language-intelligence-runtime.js";
 
-const root = "/tmp/pi-smartread-session-known-language";
+const root = join(tmpdir(), "pi-smartread-session-known-language");
 
 afterEach(() => {
   _clearSessionStore();
@@ -27,10 +29,10 @@ describe("known-file LSP session resolution", () => {
     const server = await manager.getServer("typescript", {
       purpose: "request",
       allowInstall: false,
-      knownFilePath: `${root}/src/entry.mts`,
+      knownFilePath: join(root, "src", "entry.mts"),
     });
 
-    expect(resolveServers).toHaveBeenCalledWith(`${root}/src/entry.mts`, root);
+    expect(resolveServers).toHaveBeenCalledWith(join(root, "src", "entry.mts"), root);
     expect(server?.descriptorId).toBe("known-typescript");
     expect(sessionStore.size).toBe(1);
     await manager.shutdown();
@@ -49,8 +51,8 @@ describe("known-file LSP session resolution", () => {
     }]);
     const manager = new LSPManager(root);
 
-    await expect(manager.getServer("typescript", { allowInstall: false, knownFilePath: `${root}/src/entry.py` })).resolves.toBeNull();
-    await expect(manager.getServer("typescript", { allowInstall: false, knownFilePath: `${root}/src/entry.ts`, role: "secondary" })).resolves.toBeNull();
+    await expect(manager.getServer("typescript", { allowInstall: false, knownFilePath: join(root, "src", "entry.py") })).resolves.toBeNull();
+    await expect(manager.getServer("typescript", { allowInstall: false, knownFilePath: join(root, "src", "entry.ts"), role: "secondary" })).resolves.toBeNull();
     expect(resolveServers).toHaveBeenCalledTimes(1);
   });
 });
