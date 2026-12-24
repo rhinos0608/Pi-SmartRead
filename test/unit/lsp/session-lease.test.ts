@@ -115,7 +115,7 @@ describe("session leases", () => {
     const extra = mkdtempSync(join(tmpdir(), "lsp-evict-extra-")); roots.push(extra);
     cachedManager(extra);
     // No leased victim evicted: all five leased managers survive.
-    for (const r of leasedRoots) expect(managerCache.has(r)).toBe(true);
+    for (const r of leasedRoots) expect(managerCache.has(canonicalProjectRoot(r))).toBe(true);
     await shutdownAllManagers();
   });
 
@@ -128,12 +128,12 @@ describe("session leases", () => {
     put(key, 1, Date.now(), root);
     // Refuse: in-flight manager survives, shutdown never called.
     await expect(evictManagerForRoot(root)).resolves.toBe(false);
-    expect(managerCache.has(root)).toBe(true);
+    expect(managerCache.has(canonicalProjectRoot(root))).toBe(true);
     expect(shut).not.toHaveBeenCalled();
     expect(isManagerEvictionPending(root)).toBe(true);
     // Lease release runs the deferred eviction: manager gone, no longer pending.
     releaseLease(key);
-    await vi.waitFor(() => expect(managerCache.has(root)).toBe(false));
+    await vi.waitFor(() => expect(managerCache.has(canonicalProjectRoot(root))).toBe(false));
     expect(shut).toHaveBeenCalled();
     expect(isManagerEvictionPending(root)).toBe(false);
     await shutdownAllManagers();

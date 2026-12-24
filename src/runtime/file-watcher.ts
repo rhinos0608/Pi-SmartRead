@@ -14,9 +14,10 @@
  */
 
 import { watch, type FSWatcher } from "node:fs";
-import { join, relative, resolve } from "node:path";
-import { readdirSync, statSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import ignoreDefault, { type Ignore } from "ignore";
 import { homedir } from "node:os";
 
 // ESM-safe optional require: this package is `"type": "module"`, so a bare
@@ -48,7 +49,81 @@ const POLL_INTERVAL_MS = parseInt(
  * directories. Pi's subagent transcripts and artifacts are written during a
  * session, but are not workspace source and must not consume watcher handles.
  */
-const WATCH_IGNORED_DIRECTORY = /(^|[/\\])(node_modules|\.git|dist|build|coverage|\.cache|\.next|\.pi-smartread[^/\\]*|\.pi-subagents|\.subagents|\.subagent-work|\.smart-edit-undo|graphify-out)([/\\]|$)/;
+const GENERATED_DIRS = new Set([
+  ".git", ".hg", ".svn", "node_modules", ".pnpm-store", ".yarn", ".turbo",
+  "dist", "build", "coverage", ".cache", ".next", ".nuxt", ".output", ".angular",
+  ".parcel-cache", ".svelte-kit", ".nyc_output", ".gradle", ".terraform", ".serverless",
+  ".dart_tool", ".pub-cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+  ".tox", ".venv", "venv", "Pods", ".build", "DerivedData", ".swiftpm", ".zig-cache",
+  "zig-out", "_build", ".stack-work", "dist-newstyle", ".cxx", ".vs", ".bloop",
+  ".pi-subagents", ".subagents", ".subagent-work", ".smart-edit-undo", "graphify-out",
+]);
+const GENERATED_FILE = /\.(?:o|obj|a|so|dylib|dll|exe|class|py[co]|rlib|rmeta|pdb|tsbuildinfo|beam|hi)$/i;
+const createIgnore = ignoreDefault as unknown as (options: { ignorecase: boolean }) => Ignore;
+
+// Scope matchers to one traversal. The next poll picks up edited or removed
+// rules, and ignore's internal path cache cannot grow across scans.
+function watchFilter(root: string) {
+  const rules = new Map<string, Ignore | null>();
+  function matcher(dir: string) {
+    if (!rules.has(dir)) {
+      let value: Ignore | null = null;
+      try {
+        const file = join(dir, ".gitignore");
+        if (existsSync(file) && lstatSync(file).isFile()) {
+          value = createIgnore({ ignorecase: process.platform !== "linux" }).add(readFileSync(file, "utf8"));
+        }
+      } catch { /* Missing or unreadable rules must not suppress source changes. */ }
+      rules.set(dir, value);
+    }
+    return rules.get(dir);
+  }
+
+  function excluded(path: string, directory: boolean): boolean {
+    const name = basename(path);
+    const parent = dirname(path);
+    if (name.startsWith(".pi-smartread")) return true;
+    if (directory) {
+      if (GENERATED_DIRS.has(name) || /^cmake-build-/.test(name)) return true;
+      // Ambiguous names can also be source directories.
+      if (name === "target" && ["Cargo.toml", "pom.xml", "build.sbt"].some(f => existsSync(join(parent, f)))) return true;
+      if (name === "bin" || name === "obj") {
+        try {
+          if (readdirSync(parent).some(f => /\.(cs|fs|vb)proj$/i.test(f))) return true;
+        } catch { /* Directory removed during discovery. */ }
+      }
+    } else if (GENERATED_FILE.test(name)) return true;
+
+    for (let dir = parent; ; dir = dirname(dir)) {
+      const rule = matcher(dir);
+      if (rule) {
+        const result = rule.test(relative(dir, path).split(sep).join("/") + (directory ? "/" : ""));
+        if (result.ignored || result.unignored) return result.ignored;
+      }
+      if (dir === root || dirname(dir) === dir) return false;
+    }
+  }
+  return excluded;
+}
+
+// Native callbacks can arrive below an excluded parent without a traversal.
+function ignoreEvent(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  if (!rel) return false;
+  if (rel === ".." || rel.startsWith(".." + sep)) return true;
+  const excluded = watchFilter(root);
+  let current = root;
+  for (const part of rel.split(sep)) {
+    current = join(current, part);
+    let directory = current !== path;
+    if (!directory) {
+      try { directory = lstatSync(current).isDirectory(); }
+      catch { directory = GENERATED_DIRS.has(part); }
+    }
+    if (excluded(current, directory)) return true;
+  }
+  return false;
+}
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -107,7 +182,9 @@ function guardNativeWatcher(watcher: FSWatcher, directory: string): void {
 function collectDirectories(
   root: string,
   maxCount: number,
+  workspace = root,
 ): string[] {
+  const excluded = watchFilter(workspace);
   const dirs: string[] = [root];
   const queue = [root];
 
@@ -122,9 +199,8 @@ function collectDirectories(
     for (const entry of entries) {
       if (dirs.length >= maxCount) break;
       const fullPath = join(current, entry);
-      if (WATCH_IGNORED_DIRECTORY.test(fullPath)) continue;
       try {
-        if (statSync(fullPath).isDirectory()) {
+        if (lstatSync(fullPath).isDirectory() && !excluded(fullPath, true)) {
           dirs.push(fullPath);
           queue.push(fullPath);
         }
@@ -139,6 +215,7 @@ function collectDirectories(
 
 /** Capture source-file identity without retaining any filesystem handles. */
 function scanFileState(root: string): Map<string, string> {
+  const excluded = watchFilter(root);
   const state = new Map<string, string>();
   const queue = [root];
 
@@ -153,9 +230,9 @@ function scanFileState(root: string): Map<string, string> {
 
     for (const entry of entries) {
       const absolutePath = join(directory, entry);
-      if (WATCH_IGNORED_DIRECTORY.test(absolutePath)) continue;
       try {
-        const stat = statSync(absolutePath);
+        const stat = lstatSync(absolutePath);
+        if (excluded(absolutePath, stat.isDirectory())) continue;
         if (stat.isDirectory()) {
           queue.push(absolutePath);
         } else if (stat.isFile()) {
@@ -194,7 +271,7 @@ function watchDirectoryTree(
     return;
   }
 
-  const dirs = collectDirectories(absPath, remaining);
+  const dirs = collectDirectories(absPath, remaining, root);
   for (const dir of dirs) {
     if (watchers.length >= maxWatcherCount) break;
     // If directory was previously watched (e.g. deleted and recreated),
@@ -212,7 +289,7 @@ function watchDirectoryTree(
     if (watchedDirs?.has(dir)) continue;
     try {
       const watcher = watch(dir, (_event, filename) => {
-        if (filename === null) return;
+        if (filename === null || ignoreEvent(root, join(dir, filename))) return;
         onDirty(relative(root, join(dir, filename)));
         scheduleFlush();
 
@@ -380,10 +457,11 @@ function startChokidarWatch(
     ignoreInitial: true,
     persistent: true,
     awaitWriteFinish: false,
-    ignored: (filePath: string) => WATCH_IGNORED_DIRECTORY.test(filePath),
+    ignored: (path: string) => ignoreEvent(root, path),
   });
 
   const handler = (filePath: string) => {
+    if (ignoreEvent(root, filePath)) return;
     const rel = relative(root, filePath);
     pendingPaths.add(rel);
     // True debounce: reset timer on every new event
@@ -434,7 +512,7 @@ function startRecursiveWatch(
   };
 
   const handler = (_event: string, filename: string | null) => {
-    if (filename === null) return;
+    if (filename === null || ignoreEvent(root, join(root, filename))) return;
     const rel = filename;
     pendingPaths.add(rel);
     // True debounce: reset timer on every new event
@@ -508,7 +586,7 @@ function startNonRecursiveWatch(
   for (const dir of dirs) {
     try {
       const watcher = watch(dir, (_event, filename) => {
-        if (filename === null) return;
+        if (filename === null || ignoreEvent(root, join(dir, filename))) return;
         const absPath = join(dir, filename);
         const rel = relative(root, absPath);
         pendingPaths.add(rel);

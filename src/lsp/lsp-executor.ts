@@ -5,8 +5,8 @@
  * normalize → envelope. No model-facing tool registration here.
  * Read-only use of manager/normalizer/broker/tracker/contract/registry.
  */
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   validateStrictRequest,
@@ -23,6 +23,7 @@ import { LspCursorStore } from "./lsp-cursor-store.js";
 import { AmbiguousServerError, detectLanguageFromExtension } from "./lsp-types.js";
 import { evaluateRawMethodPolicy } from "./lsp-raw-method-policy.js";
 import { executeBoundAction, type BoundActionOutcome } from "./lsp-action-adapter.js";
+import { findProjectRootWithin } from "../language-intelligence/language-intelligence-runtime.js";
 import { createBoundActionBudget, type BoundActionRequest } from "./lsp-action-origin.js";
 import { sha256OfText, type PreparedDocumentReceipt, type DocumentState } from "./lsp-document-store.js";
 import {
@@ -43,7 +44,7 @@ import {
 /** Minimal session/connection surface the executor consumes. Real LSPConnection satisfies this. */
 export interface ExecutorConnection {
   request(method: string, params: unknown, opts?: { signal?: AbortSignal }): Promise<unknown>;
-  prepareDocument?(filePath: string, text?: string, opts?: { signal?: AbortSignal; deadlineMs?: number }): Promise<PreparedDocumentReceipt>;
+  prepareDocument?(filePath: string, text?: string, opts?: { signal?: AbortSignal; deadlineMs?: number; recoverUncertain?: boolean }): Promise<PreparedDocumentReceipt>;
   getDocumentReceipt?(filePath: string): PreparedDocumentReceipt | null;
   getCapabilityRegistry?(): { can(feature: string): boolean } | null;
   isSupported?(feature: string, staticKey: string): boolean;
@@ -125,6 +126,21 @@ const PATH_OPS: ReadonlySet<string> = new Set([
 ]);
 
 
+// Path-bearing read-only navigation/document operations that may safely
+// retarget a nested project root when no explicit workspace was given.
+// Proposal/action operations keep their existing explicit routing semantics.
+const READ_ONLY_ROOT_OPS: ReadonlySet<string> = new Set([
+  "goToDefinition", "goToDeclaration", "goToTypeDefinition", "goToImplementation",
+  "findReferences", "hover", "documentHighlights", "documentSymbols",
+  "selectionRanges", "foldingRanges",
+  "semanticTokens", "completion", "signatureHelp", "inlayHints",
+  "diagnostics", "publishedDiagnostics",
+]);
+
+const TYPESCRIPT_JAVASCRIPT_LANGUAGES: ReadonlySet<string> = new Set([
+  "typescript", "typescriptreact", "javascript", "javascriptreact",
+]);
+
 const LIST_OPS: ReadonlySet<string> = new Set([
   "goToDefinition", "goToDeclaration", "goToTypeDefinition", "goToImplementation",
   "findReferences", "documentHighlights", "documentSymbols", "workspaceSymbols",
@@ -160,6 +176,78 @@ function serverInfo(conn: ExecutorConnection, root: string, languageId: string |
     projectRoot: conn.projectRoot ?? root,
     positionEncoding: enc,
   };
+}
+
+function isPathWithin(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** Realpath the deepest existing ancestor, preserving non-existent trailing segments. */
+function canonicalizeExistingPrefix(input: string): string {
+  const absolute = resolve(input);
+  const trailing: string[] = [];
+  let current = absolute;
+  while (true) {
+    try {
+      const canonical = realpathSync(current);
+      return trailing.length === 0 ? canonical : join(canonical, ...trailing.slice().reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      trailing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+interface EffectiveRequestScope {
+  readonly root: string;
+  readonly path: string | undefined;
+}
+
+/**
+ * Resolve the request root/path. Explicit workspace is always authoritative.
+ * With no explicit workspace, path-bearing read-only Rust operations may
+ * retarget to a nested Cargo root. TypeScript/JavaScript operations may
+ * retarget to a nested package/project root, or the containing directory for
+ * standalone files. Paths must stay inside the session root.
+ */
+function resolveEffectiveRequestScope(args: {
+  readonly baseRoot: string;
+  readonly resolvedPath: string | undefined;
+  readonly languageId: string | null;
+  readonly operation: StrictOperation;
+  readonly explicitWorkspace: boolean;
+}): EffectiveRequestScope {
+  const { baseRoot, resolvedPath, languageId, operation, explicitWorkspace } = args;
+  if (explicitWorkspace || resolvedPath === undefined || !languageId || !READ_ONLY_ROOT_OPS.has(operation)) {
+    return { root: baseRoot, path: resolvedPath };
+  }
+  const typescriptRoute = TYPESCRIPT_JAVASCRIPT_LANGUAGES.has(languageId);
+  const canonicalSessionRoot = canonicalizeExistingPrefix(baseRoot);
+  const canonicalPath = canonicalizeExistingPrefix(resolvedPath);
+  if (!isPathWithin(canonicalSessionRoot, canonicalPath)) {
+    return { root: baseRoot, path: resolvedPath };
+  }
+  const detected = findProjectRootWithin(canonicalPath, canonicalSessionRoot);
+  const canonicalDetected = detected === null ? null : canonicalizeExistingPrefix(detected);
+  // Never retarget to an ancestor root or outside the session scope.
+  if (canonicalDetected !== null && !isPathWithin(canonicalSessionRoot, canonicalDetected)) {
+    return { root: baseRoot, path: resolvedPath };
+  }
+  if (canonicalDetected !== null && canonicalDetected !== canonicalSessionRoot && isPathWithin(canonicalDetected, canonicalPath)) {
+    return { root: canonicalDetected, path: canonicalPath };
+  }
+  // Only a bounded marker search that found no project root may use the
+  // containing directory as a standalone TypeScript/JavaScript project.
+  if (typescriptRoute && canonicalDetected === null) {
+    const containingDirectory = dirname(canonicalPath);
+    if (isPathWithin(canonicalSessionRoot, containingDirectory)) {
+      return { root: containingDirectory, path: canonicalPath };
+    }
+  }
+  return { root: baseRoot, path: resolvedPath };
 }
 
 function toUri(path: string): string {
@@ -225,7 +313,7 @@ function isDeadConnection(err: unknown): boolean {
 function isTimeoutError(err: unknown): boolean {
   const e = err as { name?: string; message?: string } | null;
   if (!e || typeof e !== "object") return false;
-  if (e.name === "LspRequestTimeoutError") return true;
+  if (e.name === "LspRequestTimeoutError" || e.name === "TimeoutError") return true;
   return /timed out after/i.test(String(e.message ?? ""));
 }
 
@@ -489,12 +577,12 @@ async function acquireLiveByLanguage(root: string, language: string): Promise<{ 
 
 /** Best-effort release of a scan-acquired lease: notify the injected releaser
  * (tests) and decrement the real session store (production). Either may no-op. */
-async function releaseScanLease(deps: ExecutorDeps, key: string | null): Promise<void> {
+async function releaseScanLease(deps: ExecutorDeps, key: string | null, expectedConn?: object): Promise<void> {
   if (!key) return;
   try { deps.release?.(key); } catch { /* best-effort */ }
   try {
     const { releaseLease } = await import("./lsp-manager.js");
-    releaseLease(key);
+    releaseLease(key, expectedConn);
   } catch { /* best-effort */ }
 }
 
@@ -621,9 +709,19 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
   const validated = validateStrictRequest(req);
   if (!validated.ok) throw new Error(validated.error);
   const parsed = validated.value as StrictRequest;
-  const root = resolve(parsed.workspace ?? deps.cwd ?? process.cwd());
+  const baseRoot = resolve(parsed.workspace ?? deps.cwd ?? process.cwd());
+  const resolvedPath = parsed.path ? resolve(baseRoot, parsed.path) : undefined;
+  const resolvedLanguageId = resolvedPath ? (detectLanguageFromExtension(resolvedPath) ?? null) : null;
+  const scope = resolveEffectiveRequestScope({
+    baseRoot,
+    resolvedPath,
+    languageId: resolvedLanguageId,
+    operation: parsed.operation,
+    explicitWorkspace: parsed.workspace !== undefined,
+  });
+  const root = scope.root;
   const r: StrictRequest = parsed.path
-    ? { ...parsed, path: resolve(root, parsed.path) }
+    ? { ...parsed, path: scope.path as string }
     : parsed;
   const def = getOperationDef(r.operation);
   if (!def) throw new Error(`unknown operation: ${String((r as { operation?: unknown }).operation)}`);
@@ -653,6 +751,7 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
   const affinity = deps.affinity ?? sharedAffinity;
   const timeoutMs = r.timeoutMs ?? deps.defaultTimeoutMs ?? 15000;
   const signal = deps.signal;
+  const now = deps.now ?? Date.now;
   // Routing hint: path first, then item uri (hierarchy/resolve ops carry no path).
   // No "typescript" fallback — a null languageId means unroutable except via
   // manager-level fanout (pathless workspaceSymbols) or explicit ambiguity.
@@ -681,10 +780,24 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
 
   // 3. Routing with lease.
   let conn: ExecutorConnection | null = null;
+  let leaseConn: ExecutorConnection | null = null;
   let leaseKey: string | null = null;
+  let retryUsed = false;
+  let requestStartedAt = 0;
+  const implicitFileRead = parsed.workspace === undefined
+    && resolvedPath !== undefined
+    && resolvedLanguageId !== null
+    && READ_ONLY_ROOT_OPS.has(parsed.operation);
+  const canonicalSessionRoot = implicitFileRead ? canonicalizeExistingPrefix(baseRoot) : null;
+  const canonicalKnownFilePath = implicitFileRead ? canonicalizeExistingPrefix(resolvedPath!) : null;
+  const knownFilePath = canonicalSessionRoot !== null && canonicalKnownFilePath !== null
+    && isPathWithin(canonicalSessionRoot, canonicalKnownFilePath)
+    ? canonicalKnownFilePath
+    : undefined;
   const sessionOpts: Record<string, unknown> = {
     purpose: "request",
     allowInstall: false,
+    ...(knownFilePath ? { knownFilePath } : {}),
     ...(r.server ? { descriptorId: r.server } : {}),
   };
   try {
@@ -738,7 +851,7 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
           // Explicit server/session identity wins; item.uri is advisory only.
           // On conflict → ambiguous (pick neither); on agreement → proceed.
           if (itemHint && connLanguages(found.conn).length > 0 && !connLanguages(found.conn).includes(itemHint)) {
-            await releaseScanLease(deps, found.key);
+            await releaseScanLease(deps, found.key, found.conn);
             const info: StrictServerInfo = {
               descriptorId: r.server ?? "unknown",
               name: r.server ?? "unknown",
@@ -760,6 +873,7 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
             };
           }
           conn = found.conn;
+          leaseConn = found.conn;
           leaseKey = found.key;
         }
         // miss → unavailable via !conn below (never spawn)
@@ -769,6 +883,7 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
         const found = await acquireLiveByLanguage(root, itemHint);
         if (found) {
           conn = found.conn;
+          leaseConn = found.conn;
           leaseKey = found.key;
         }
       }
@@ -776,6 +891,7 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
       const acquired = await defaultAcquire(deps, root, languageId, sessionOpts);
       if (acquired) {
         conn = acquired.conn;
+        leaseConn = acquired.conn;
         leaseKey = acquired.key;
       }
     } catch (err) {
@@ -990,10 +1106,25 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
     }
 
     const runOnce = async (): Promise<StrictEnvelope> => {
+      const remainingRequestMs = requestStartedAt + timeoutMs - now();
+      if (signal?.aborted) {
+        const error = new Error("LSP request cancelled");
+        error.name = "AbortError";
+        throw error;
+      }
+      if (remainingRequestMs <= 0) {
+        const error = new Error("LSP request timed out");
+        error.name = "TimeoutError";
+        throw error;
+      }
       // 5. Document prep for path-bearing ops.
       if (r.path && PATH_OPS.has(r.operation) && conn!.prepareDocument) {
         try {
-          await conn!.prepareDocument(r.path);
+          await conn!.prepareDocument(r.path, undefined, {
+            signal,
+            deadlineMs: requestStartedAt + timeoutMs,
+            ...(def.idempotent && PATH_OPS.has(r.operation) ? { recoverUncertain: true } : {}),
+          });
         } catch (err) {
           if (isNotReadyError(err)) {
             return {
@@ -1006,14 +1137,34 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
         }
       }
 
+      // Preparation may consume the remaining request budget. Preserve
+      // cancellation and check the same absolute deadline before diagnostics.
+      if (signal?.aborted) {
+        const error = new Error("LSP request cancelled");
+        error.name = "AbortError";
+        throw error;
+      }
+      const diagnosticsRemainingMs = requestStartedAt + timeoutMs - now();
+      if (diagnosticsRemainingMs <= 0) {
+        const error = new Error("LSP request timed out");
+        error.name = "TimeoutError";
+        throw error;
+      }
+
       // 8. Diagnostics ops via broker.
       if (r.operation === "diagnostics" || r.operation === "workspaceDiagnostics" || r.operation === "publishedDiagnostics") {
-        return await runDiagnostics(conn!, r, method, info, cursors, timeoutMs, signal);
+        return await runDiagnostics(conn!, r, method, info, cursors, diagnosticsRemainingMs, signal);
       }
 
       // Wire issue with timeout; cancellation wins.
       const params = buildParams(r);
-      const raw = await issueWithTimeout(conn!, method, params, timeoutMs, signal);
+      const remainingMs = requestStartedAt + timeoutMs - now();
+      if (remainingMs <= 0) {
+        const error = new Error("LSP request timed out");
+        error.name = "TimeoutError";
+        throw error;
+      }
+      const raw = await issueWithTimeout(conn!, method, params, remainingMs, signal);
       const { value, malformed } = normalizeByOp(r.operation, raw, deps.includeSymbolProvenance === true);
       if (malformed) {
         return {
@@ -1095,40 +1246,72 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
         error: { code: (fail as { name?: string })?.name ?? "error", message: String((fail as Error)?.message ?? fail) },
       };
     };
+    requestStartedAt = now();
     try {
       return await runOnce();
     } catch (err) {
       // Caller mistakes (e.g. invalid cursor) throw via tool-error path, never a status.
       if ((err as Error)?.message === "invalid cursor") throw err;
-      // 7. Exactly-once retry: typed dead-connection/process-exit + idempotent reads only.
-      // Reacquire a FRESH session (release dead lease, acquire again) before
-      // re-issuing; never re-issue on the same dead connection.
-      if (def.idempotent && r.operation !== "request" && isDeadConnection(err)) {
+      const failureCode = (err as { code?: unknown } | null)?.code;
+      const recoverableRead = def.idempotent && PATH_OPS.has(r.operation) && r.operation !== "request";
+      if (!retryUsed && recoverableRead && failureCode === -32801 && !signal?.aborted && now() < requestStartedAt + timeoutMs) {
+        retryUsed = true;
+        try {
+          const retried = await runOnce();
+          return retried;
+        } catch (retryErr) {
+          if ((retryErr as Error)?.message === "invalid cursor") throw retryErr;
+          return classifyFailure(retryErr);
+        }
+      }
+      // Exactly-once dead-connection retry shares its budget with ContentModified recovery.
+      if (!retryUsed && def.idempotent && r.operation !== "request" && isDeadConnection(err) && !signal?.aborted && now() < requestStartedAt + timeoutMs) {
+        retryUsed = true;
         // Drop the dead handle FIRST: a failed reacquire must never leave conn
         // pointing at the dead connection (retries would re-issue on it).
-        conn = null;
-        try {
-          if (leaseKey) {
-            try { deps.release?.(leaseKey); } catch { /* best-effort */ }
-            try {
-              const { releaseLease } = await import("./lsp-manager.js");
-              releaseLease(leaseKey);
-            } catch { /* best-effort */ }
-          }
-        } catch { /* release is best-effort */ }
+        const failedConn = conn;
+        if (leaseKey) await releaseScanLease(deps, leaseKey, leaseConn ?? failedConn ?? undefined);
         leaseKey = null;
+        conn = null;
+        leaseConn = null;
         try {
           // Pathless dead-retry reuses the resolved pathless mechanism (scan
           // identity), never the generic acquire — which must not run pathless.
-          const reacquired = !r.path
-            ? (r.server
-              ? await acquireByServerId(root, r.server)
-              : itemHint
-                ? await acquireLiveByLanguage(root, itemHint)
-                : null)
-            : await defaultAcquire(deps, root, languageId, sessionOpts);
+          const reacquireRemainingMs = requestStartedAt + timeoutMs - now();
+          const reacquired = reacquireRemainingMs > 0
+            ? await withOpTimeout((reacquireSignal) => {
+                const pending = !r.path
+                  ? (r.server
+                    ? acquireByServerId(root, r.server)
+                    : itemHint
+                      ? acquireLiveByLanguage(root, itemHint)
+                      : Promise.resolve(null))
+                  : defaultAcquire(deps, root, languageId, sessionOpts);
+                return pending.then((value) => {
+                  if (value && reacquireSignal.aborted) void releaseScanLease(deps, value.key, value.conn);
+                  return value;
+                });
+              }, reacquireRemainingMs, signal).catch((reacquireError) => {
+                if (isTimeoutError(reacquireError)) {
+                  return { status: classifyStatus({ kind: "timeout" }), operation: r.operation, method, server: info, error: { code: "timeout", message: "LSP request timed out" }, meta: { truncated: false } } as StrictEnvelope;
+                }
+                if (isCancelledError(reacquireError)) {
+                  return { status: classifyStatus({ kind: "cancelled" }), operation: r.operation, method, server: info, error: { code: "cancelled", message: "LSP request cancelled" }, meta: { truncated: false } } as StrictEnvelope;
+                }
+                throw reacquireError;
+              })
+            : null;
+          if (reacquired && "status" in reacquired) return reacquired;
+          if (reacquired && now() >= requestStartedAt + timeoutMs) {
+            await releaseScanLease(deps, reacquired.key, reacquired.conn);
+            conn = null;
+            leaseConn = null;
+            leaseKey = null;
+            throw Object.assign(new Error("LSP request timed out"), { name: "LspRequestTimeoutError" });
+          }
           if (reacquired) {
             conn = reacquired.conn;
+            leaseConn = reacquired.conn;
             leaseKey = reacquired.key;
             info = serverInfo(conn, root, languageId, r, itemHint);
             // Re-gate capability on the fresh handle before re-issuing:
@@ -1207,13 +1390,7 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
     // Release both channels best-effort: the injected releaser (test seam)
     // and the real session store (scan-acquired production leases). Each
     // no-ops on foreign keys, so dual release is safe.
-    if (leaseKey) {
-      try { deps.release?.(leaseKey); } catch { /* release is best-effort */ }
-      try {
-        const { releaseLease } = await import("./lsp-manager.js");
-        releaseLease(leaseKey);
-      } catch { /* release is best-effort */ }
-    }
+    if (leaseKey) await releaseScanLease(deps, leaseKey, leaseConn ?? conn ?? undefined);
   }
 }
 
@@ -1282,8 +1459,8 @@ function paginate(
 }
 
 interface BrokerLike {
-  pullDocument?(uri: string, opts?: { previousResultId?: string | null }): Promise<{ source: string; diagnostics: unknown[]; receipt: number | null; resultId: string | null; version: number | null; confirmed: boolean }>;
-  pullWorkspace?(opts?: { identifier?: string; previousResultIds?: Array<{ uri: string; value: string }> }): Promise<{ source: string; diagnostics: unknown[]; receipt: number | null; resultId: string | null; version: number | null; confirmed: boolean; reports?: Array<{ uri: string | null; version?: number | null; resultId: string | null; kind: string; diagnostics: unknown[] }>; resultIds?: Array<{ uri: string | null; value: string | null }> }>;
+  pullDocument?(uri: string, opts?: { previousResultId?: string | null; signal?: AbortSignal }): Promise<{ source: string; diagnostics: unknown[]; receipt: number | null; resultId: string | null; version: number | null; confirmed: boolean }>;
+  pullWorkspace?(opts?: { identifier?: string; previousResultIds?: Array<{ uri: string; value: string }>; signal?: AbortSignal }): Promise<{ source: string; diagnostics: unknown[]; receipt: number | null; resultId: string | null; version: number | null; confirmed: boolean; reports?: Array<{ uri: string | null; version?: number | null; resultId: string | null; kind: string; diagnostics: unknown[] }>; resultIds?: Array<{ uri: string | null; value: string | null }> }>;
   readPush?(filePath: string): { source: string; diagnostics: unknown[]; receipt: number | null; resultId: string | null; version: number | null; confirmed: boolean };
   getPullState?(filePath: string): { resultId: string | null } | null;
 }
@@ -1335,7 +1512,7 @@ async function runDiagnostics(
     if (!broker?.pullWorkspace) {
       return { status: classifyStatus({ kind: "unsupported" }), operation: r.operation, method, server: info, result: null, meta: { truncated: false } };
     }
-    const res = await withOpTimeout(broker.pullWorkspace(r.identifier ? { identifier: r.identifier } : undefined), timeoutMs, signal);
+    const res = await withOpTimeout((requestSignal) => broker.pullWorkspace!(r.identifier ? { identifier: r.identifier, signal: requestSignal } : { signal: requestSignal }), timeoutMs, signal);
     // Honesty: unconfirmed workspace pull → not_ready (freshness unknown),
     // never ok/empty. Only confirmed results map to ok/empty.
     if (!res.confirmed) {
@@ -1384,7 +1561,7 @@ async function runDiagnostics(
       let prev: string | null = null;
       try { prev = broker.getPullState?.(uri)?.resultId ?? null; } catch { prev = null; }
       res = await withOpTimeout(
-        prev ? broker.pullDocument(uri, { previousResultId: prev }) : broker.pullDocument(uri),
+        (requestSignal) => broker.pullDocument!(uri, { ...(prev ? { previousResultId: prev } : {}), signal: requestSignal }),
         timeoutMs,
         signal,
       );
@@ -1396,7 +1573,7 @@ async function runDiagnostics(
       // Caller cancellation is terminal for this operation; do not disguise it
       // as a push-diagnostics fallback. Other pull failures may still fall
       // back to an already-confirmed push receipt.
-      if (isCancelledError(err) || signal?.aborted) throw err;
+      if ((err as { code?: unknown } | null)?.code === -32801 || isCancelledError(err) || isTimeoutError(err) || signal?.aborted) throw err;
       res = broker.readPush?.(r.path as string) ?? null;
     }
   } else {
@@ -1444,23 +1621,28 @@ async function runDiagnostics(
   };
 }
 
-async function withOpTimeout<T>(p: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+async function withOpTimeout<T>(operation: Promise<T> | ((signal: AbortSignal) => Promise<T>), timeoutMs: number, signal?: AbortSignal): Promise<T> {
   if (signal?.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(Object.assign(new Error("LSP request timed out"), { name: "LspRequestTimeoutError" })),
-      timeoutMs,
-    );
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(Object.assign(new Error("LSP request timed out"), { name: "LspRequestTimeoutError" }));
+    }, timeoutMs);
   });
   const cancelled = signal
     ? new Promise<never>((_, reject) => {
-        onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        onAbort = () => {
+          controller.abort();
+          reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        };
         signal.addEventListener("abort", onAbort, { once: true });
       })
     : null;
   try {
+    const p = typeof operation === "function" ? operation(controller.signal) : operation;
     return await Promise.race(cancelled ? [p, timeout, cancelled] : [p, timeout]);
   } finally {
     if (timer) clearTimeout(timer);

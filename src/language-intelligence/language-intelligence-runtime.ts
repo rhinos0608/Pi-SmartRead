@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
-import { join, dirname, resolve, extname, delimiter, basename } from "node:path";
+import { join, dirname, resolve, relative, isAbsolute, extname, delimiter, basename } from "node:path";
 import { LANGUAGE_SERVER_CATALOG, type ServerDescriptor, getDescriptorsForLanguage } from "./language-server-catalog.js";
 import { loadConfig, isRootTrusted } from "./language-intelligence-config.js";
 import { isServerInstalled, getInstalledBinPath } from "./language-intelligence-installer.js";
@@ -133,6 +133,29 @@ export function detectProjectRoot(filePath: string, cwd: string): string {
   }
   const markers = allMarkersForLanguage(languageId);
   return detectRoot(filePath, cwd, markers);
+}
+
+/** Find the nearest language project marker without crossing the workspace boundary. */
+export function findProjectRootWithin(filePath: string, workspaceRoot: string): string | null {
+  const boundary = resolve(workspaceRoot);
+  let dir: string | null = dirname(resolve(filePath));
+  const language = detectLanguageId(filePath);
+  if (!language) return null;
+  const markers = allMarkersForLanguage(language);
+  while (dir) {
+    const relativeToBoundary = relative(boundary, dir);
+    if (relativeToBoundary === ".." || relativeToBoundary.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(relativeToBoundary)) {
+      return null;
+    }
+    if (markers.some((marker) => existsSync(join(dir!, marker)))) {
+      try { return realpathSync(dir); } catch { return dir; }
+    }
+    if (dir === boundary) return null;
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return null;
 }
 
 function allMarkersForLanguage(languageId: string): string[] {

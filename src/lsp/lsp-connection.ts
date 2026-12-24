@@ -4,8 +4,9 @@
  * Split from lsp-bridge.ts (Phase B): connection lifecycle, document tracking,
  * semantic actions, plus the fail-closed WorkspaceEdit parser. No behavior change.
  */
+import { connectBroker, type SharedTransport } from "./shared-transport.js";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -13,7 +14,7 @@ import type { LspWorkspaceEdit } from "@rhinos0608/pi-workspace-protocol";
 import { type LSPDiagnostic, type LSPHoverResult, type LSPRange, type LSPWorkspaceSymbol } from "./lsp-types.js";
 import { SERVER_REQUEST_HANDLERS, type ServerRequestContext } from "./lsp-server-request-handlers.js";
 import { LspCapabilityRegistry } from "./lsp-capability-registry.js";
-import { LspDocumentStore, syncConfigFromCapability, type PreparedDocumentReceipt } from "./lsp-document-store.js";
+import { LspDocumentStore, syncConfigFromCapability, type DocumentSyncConfig, type PreparedDocumentReceipt } from "./lsp-document-store.js";
 import { LspDiagnosticsBroker } from "./lsp-diagnostics-broker.js";
 import { LspReadinessTracker, type Readiness } from "./lsp-readiness-tracker.js";
 import { convertOffset, positionEncodingsAdvertisement, resolveNegotiatedEncoding, type PositionEncoding } from "./lsp-position-codec.js";
@@ -37,7 +38,7 @@ interface LspIncomingMessage {
   method?: unknown;
   params?: unknown;
   result?: unknown;
-  error?: { message?: string };
+  error?: { code?: number; message?: string };
 }
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -85,6 +86,13 @@ export class LspRequestTimeoutError extends Error {
   constructor(method: string) {
     super(`LSP request ${method} timed out`);
     this.name = "LspRequestTimeoutError";
+  }
+}
+
+export class LspServerResponseError extends Error {
+  constructor(message: string, readonly code?: number) {
+    super(message);
+    this.name = "LspServerResponseError";
   }
 }
 
@@ -253,6 +261,7 @@ function hasRenamePrepareSupport(caps: Record<string, unknown> | null): boolean 
  * through the private requestNow path, which a public-request wrapper can
  * never intercept, so overrides travel here instead of a monkey-patch. */
 export interface LSPConnectionStartOptions {
+  sharingKey?: string;
   env?: Record<string, string>;
   initializationOptions?: Record<string, unknown>;
   workspaceFolders?: string[];
@@ -267,12 +276,13 @@ export class LSPConnection {
   /** Cap on accumulated stdout buffer size before we force-close the connection. */
   private static readonly BUFFER_LIMIT_BYTES = 50 * 1024 * 1024; // 50MB
 
-  private proc: ReturnType<typeof spawn> | null = null;
+  private proc: ReturnType<typeof spawn> | SharedTransport | null = null;
   private reqId = 1;
   private pending = new Map<number, PendingRequest>();
   /** Bounded FIFO of cancelled request ids; late responses to these ids are absorbed, never settled. */
   private cancelledTombstones = new Set<number>();
   private buffer = Buffer.alloc(0);
+  hasPendingRequests(): boolean { return this.pending.size > 0; }
   private closed = false;
 
   readonly connectionId = randomUUID();
@@ -404,7 +414,21 @@ export class LSPConnection {
     this.initPromise.catch(() => {});
     this.rootPath = resolve(rootUri);
     this.sessionWorkspaceFolders = opts?.workspaceFolders ?? [rootUri];
-    this.proc = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], ...(opts?.env ? { env: { ...process.env, ...opts.env } } : {}) });
+    const env = opts?.env ? { ...process.env, ...opts.env } : process.env;
+    if (opts?.sharingKey && process.env.PI_LSP_SHARED !== "0") {
+      const broker = fileURLToPath(new URL("./shared-server.mjs", import.meta.url));
+      const identity = [opts.sharingKey, this.rootPath, command, args, process.env.PATH, process.execPath, readFileSync(broker, "utf8")];
+      const digest = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+      try {
+        this.proc = await connectBroker(broker, digest, command, args, this.rootPath, env, () => this.shutdownStarted);
+      } catch (error) {
+        this.lifecycle = "failed";
+        this.initReject?.(error);
+        throw error;
+      }
+    } else {
+      this.proc = spawn(command, args, { cwd: this.rootPath, stdio: ["pipe", "pipe", "pipe"], ...(opts?.env ? { env } : {}) });
+    }
     const spawnedProc = this.proc;
     const spawnedStdin = spawnedProc.stdin;
     this.transportStdin = spawnedStdin;
@@ -594,7 +618,7 @@ export class LSPConnection {
   async prepareDocument(
     filePath: string,
     text?: string,
-    opts?: { signal?: AbortSignal; deadlineMs?: number },
+    opts?: { signal?: AbortSignal; deadlineMs?: number; recoverUncertain?: boolean },
   ): Promise<PreparedDocumentReceipt> {
     const signal = opts?.signal;
     const deadlineMs = opts?.deadlineMs;
@@ -637,7 +661,11 @@ export class LSPConnection {
         );
       }
 
-      // 4. Content resolution
+      // 4. Recover before reading disk: the file may change while didClose is pending.
+      const uncertainState = this.documentStore.get(canonical);
+      if (uncertainState?.uncertain && opts?.recoverUncertain) {
+        await this.recoverUncertainDocument(canonical, uncertainState.uri, uncertainState.stateId, uncertainState.mutationGeneration, syncConfig, signal, effectiveDeadline);
+      }
       const content = text ?? (existsSync(canonical) ? readFileSync(canonical, "utf-8") : "");
       if (signal?.aborted) throw new LspRequestCancelledError("prepareDocument");
       if (Date.now() >= effectiveDeadline) throw new LspRequestTimeoutError("prepareDocument");
@@ -768,6 +796,39 @@ export class LSPConnection {
     });
   }
 
+  private async recoverUncertainDocument(
+    canonicalPath: string,
+    uri: string,
+    expectedStateId: string,
+    expectedMutationGeneration: number,
+    syncConfig: DocumentSyncConfig,
+    signal: AbortSignal | undefined,
+    deadlineMs: number,
+  ): Promise<void> {
+    const expectedProc = this.proc;
+    const expectedStdin = this.transportStdin;
+    const expectedTransportId = this.transportId;
+    await this.sendFrameWithCallback(
+      { jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } },
+      { signal, deadlineMs },
+      expectedProc,
+      expectedStdin,
+      expectedTransportId,
+    );
+    if (signal?.aborted) throw new LspRequestCancelledError("prepareDocument");
+    if (Date.now() >= deadlineMs) throw new LspRequestTimeoutError("prepareDocument");
+    if (!this.isLiveTransport(expectedProc, expectedStdin, expectedTransportId)) throw new LspServerExitError();
+    if (this.lifecycle !== "ready") throw new LspServerExitError();
+    const currentSyncConfig = this.advertisedSyncConfig;
+    if (currentSyncConfig.openClose !== syncConfig.openClose || currentSyncConfig.change !== syncConfig.change) {
+      throw new Error("LSP synchronization configuration changed during document recovery");
+    }
+    const closed = this.documentStore.resetAfterConfirmedClose(canonicalPath, expectedStateId, expectedMutationGeneration);
+    if (!closed) throw new Error(`LSP document recovery state changed for ${canonicalPath}`);
+    this.diagnostics.delete(canonicalPath);
+    this.diagnosticsBroker.invalidate(canonicalPath);
+  }
+
   /**
    * Submit one JSON-RPC frame using local writable callback success.
    * `write() === false` is backpressure, not error.
@@ -776,7 +837,7 @@ export class LSPConnection {
   private async sendFrameWithCallback(
     frame: unknown,
     opts: { signal?: AbortSignal; deadlineMs: number },
-    expectedProc: ReturnType<typeof spawn> | null,
+    expectedProc: ReturnType<typeof spawn> | SharedTransport | null,
     expectedStdin: ReturnType<typeof spawn>["stdin"],
     expectedTransportId: string,
   ): Promise<void> {
@@ -824,7 +885,7 @@ export class LSPConnection {
   }
 
   private isLiveTransport(
-    proc: ReturnType<typeof spawn> | null,
+    proc: ReturnType<typeof spawn> | SharedTransport | null,
     stdin: ReturnType<typeof spawn>["stdin"],
     transportId: string,
   ): boolean {
@@ -1340,6 +1401,13 @@ export class LSPConnection {
       try {
         const diags = (params?.diagnostics ?? []) as LSPDiagnostic[];
         const resolved = resolve(fileURLToPath(uri));
+        const state = this.documentStore.get(resolved);
+        if (state?.uncertain) return;
+        if (state?.recoveryVersion !== undefined) {
+          // An unversioned notification cannot distinguish the two lifecycles.
+          const receipt = this.getDocumentReceipt(resolved);
+          if (!receipt || (params as { version?: unknown }).version !== receipt.version) return;
+        }
         this.diagnostics.set(resolved, diags);
         const p = params as { version?: unknown; resultId?: unknown };
         this.diagnosticsBroker.recordPush(resolved, diags, {
@@ -1370,7 +1438,10 @@ export class LSPConnection {
     const pending = this.pending.get(id);
     if (!pending) return;
     this.clearPending(id, pending);
-    if (msg.error) pending.reject(new Error(msg.error.message));
+    if (msg.error) {
+      const code = typeof msg.error.code === "number" ? msg.error.code : undefined;
+      pending.reject(new LspServerResponseError(msg.error.message ?? "LSP server error", code));
+    }
     else pending.resolve(msg.result);
   }
 
@@ -1386,7 +1457,7 @@ export class LSPConnection {
   }
 
   private failTransport(
-    proc: ReturnType<typeof spawn>,
+    proc: ReturnType<typeof spawn> | SharedTransport,
     stdin?: ReturnType<typeof spawn>["stdin"],
   ): void {
     if (proc !== this.proc || (stdin !== undefined && (proc.stdin !== stdin || stdin !== this.transportStdin)) || this.closed) return;

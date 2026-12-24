@@ -5,12 +5,12 @@
  * prepareDocument/shutdown/evict/invalidate helpers. No behavior change.
  */
 import type { LspWorkspaceEdit } from "@rhinos0608/pi-workspace-protocol";
-import { realpathSync, existsSync } from "node:fs";
-import { basename, dirname, resolve, join } from "node:path";
+import { basename, dirname, resolve, relative, isAbsolute, sep } from "node:path";
 import { LSPConnection } from "./lsp-connection.js";
 import type { PreparedDocumentReceipt } from "./lsp-document-store.js";
 import { canonicalProjectRoot, computeConfigFingerprint, buildSessionKey } from "./lsp-session-key.js";
 import { getActiveCatalog, getDescriptorsForLanguage, TYPESCRIPT_DESCRIPTOR_ID, TlsSemanticOnlyConflictError, applyTlsSemanticOnlyPolicy, isKnownTlsLaunch } from "../language-intelligence/language-server-catalog.js";
+import { findProjectRootWithin, resolveAllLanguageServers } from "../language-intelligence/language-intelligence-runtime.js";
 import { AmbiguousServerError, type LspSessionOptions } from "./lsp-types.js";
 import {
   ALL_SERVER_CONFIGS,
@@ -49,11 +49,19 @@ function shutdownCap(ms: number): { promise: Promise<void>; cancel: () => void }
   return { promise, cancel: () => clearTimeout(timer) };
 }
 
+async function shutdownConnectionWithCap(conn: LSPConnection): Promise<void> {
+  const cap = shutdownCap(LSP_MANAGER_SHUTDOWN_CAP_MS);
+  try { await Promise.race([conn.shutdown(), cap.promise]); } catch { /* best effort */ }
+  finally { cap.cancel(); }
+}
+
 export class LSPManager {
   private connections = new Map<string, LSPConnection>();
+  private readonly pendingConnections = new Set<LSPConnection>();
   private rootUri: string;
   private availableConfigs: ServerConfig[];
   private _startupPromise: Promise<void> | null = null;
+  private isShutdown = false;
 
   /** Exposes merged configs for behavioral regression tests. */
   getAvailableConfigs(): ServerConfig[] { return this.availableConfigs; }
@@ -115,8 +123,9 @@ export class LSPManager {
 
   /** Eagerly start all available LSP servers in parallel. */
   async startAll(): Promise<void> {
+    if (this.isShutdown) return;
     if (this._startupPromise) return this._startupPromise;
-    this._startupPromise = this._doStartAll();
+    this._startupPromise = this._doStartAll().finally(() => { this._startupPromise = null; });
     return this._startupPromise;
   }
 
@@ -156,36 +165,27 @@ export class LSPManager {
     }
 
     const selectedConfigs = [...new Set(configForLanguage.values())];
-    const promises: Promise<void>[] = [];
-    for (const config of selectedConfigs) {
-      promises.push((async () => {
-        try {
-          const conn = new LSPConnection();
-          conn.languageIds = config.languageIds;
-          conn.descriptorId = config.descriptorId ?? config.command;
-          conn.name = basename(config.command);
-          conn.projectRoot = canonicalProjectRoot(this.rootUri);
-          // TLS semantic-only policy on the eager path: no legacy fallback
-          // connection stays in partial-semantic mode. A conflicting
-          // configured value throws here and is skipped like any other eager
-          // start failure; it surfaces clearly on the on-demand startSession
-          // path when the session is actually requested.
-          const eagerInitOptions = this.effectiveInitOptions(config.descriptorId, config.command, config.args, config.initializationOptions);
-          await conn.start(config.command, config.args, this.rootUri, {
-            ...(eagerInitOptions !== undefined ? { initializationOptions: eagerInitOptions } : {}),
-            workspaceFolders: [canonicalProjectRoot(this.rootUri)],
-          });
-          for (const langId of config.languageIds) {
-            if (configForLanguage.get(langId) === config) {
-              this.connections.set(langId, conn);
-            }
-          }
-        } catch {
-          // Server unavailable for this language — next bridge call can retry
+    await Promise.all(selectedConfigs.map(async config => {
+      const language = config.languageIds.find(id => configForLanguage.get(id) === config);
+      if (!language) return;
+      try {
+        const conn = await this.startSession(language, config);
+        if (!conn || this.isShutdown) return;
+        for (const id of config.languageIds) {
+          if (configForLanguage.get(id) === config) this.connections.set(id, conn);
         }
-      })());
-    }
-    await Promise.all(promises);
+      } catch { /* One unavailable server must not block other languages. */ }
+    }));
+  }
+
+  /** Forget every language alias before asynchronous shutdown begins. */
+  forgetConnection(conn: LSPConnection): void {
+    for (const [alias, value] of this.connections) if (value === conn) this.connections.delete(alias);
+  }
+
+  get busy(): boolean {
+    return this.pendingConnections.size > 0 || this._startupPromise !== null ||
+      [...this.connections.values()].some(conn => conn.hasPendingRequests?.());
   }
 
   get detectedLanguages(): string[] {
@@ -200,11 +200,29 @@ export class LSPManager {
     return this.connections.size;
   }
 
-  async getServer(languageId: string, opts?: { purpose?: "warmup" | "request" } & LspSessionOptions): Promise<LSPConnection | null> {
+  async getServer(languageId: string, opts?: { purpose?: "warmup" | "request" } & LspSessionOptions & { knownFilePath?: string }): Promise<LSPConnection | null> {
+    if (this.isShutdown) return null;
     // Await eager startup if still in progress
     if (this._startupPromise) await this._startupPromise;
-    const session = opts as LspSessionOptions | undefined;
-    const candidates = this.availableConfigs.filter((c) => c.languageIds.includes(languageId));
+    if (this.isShutdown) return null;
+    const session = opts as (LspSessionOptions & { knownFilePath?: string }) | undefined;
+    let candidates = this.availableConfigs.filter((c) => c.languageIds.includes(languageId));
+    if (candidates.length === 0 && session?.allowInstall === false && session.knownFilePath && resolve(session.knownFilePath) === session.knownFilePath && detectLanguageFromExtension(session.knownFilePath) === languageId) {
+      const root = canonicalProjectRoot(this.rootUri);
+      const fileDir = canonicalProjectRoot(dirname(session.knownFilePath));
+      const rel = relative(root, fileDir);
+      if (rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
+        candidates = resolveAllLanguageServers(session.knownFilePath, root)
+          .filter((entry) => entry.root === root)
+          .map((entry) => {
+            const knownTlsDescriptor = isKnownTlsLaunch(entry.executable, entry.args)
+              ? getDescriptorsForLanguage(languageId).find((descriptor) => descriptor.id === TYPESCRIPT_DESCRIPTOR_ID)
+              : undefined;
+            const descriptor = getDescriptorsForLanguage(languageId).find((candidate) => candidate.id === entry.descriptorId) ?? knownTlsDescriptor;
+            return { command: entry.executable, args: entry.args, languageIds: descriptor?.languageIds ?? [languageId], descriptorId: entry.descriptorId, ...(entry.role !== undefined ? { role: entry.role } : {}) };
+          });
+      }
+    }
     // Multi same-language servers require explicit selection.
     const distinct = new Map(candidates.map((c) => [`${c.descriptorId ?? c.command}::${c.command}::${JSON.stringify(c.args)}`, c]));
     if (distinct.size > 1 && !session?.descriptorId && !session?.serverId && !session?.role) {
@@ -234,13 +252,13 @@ export class LSPManager {
         return existing.conn;
       }
     }
-    // Legacy eager connections predate fingerprinted session identity and
-    // carry no lease key. Strict executor requests pass allowInstall:false;
-    // never satisfy those from the eager cache or an LRU eviction could kill
-    // an in-flight request and descriptor/config provenance would be lost.
+    // Legacy keyless connections predate fingerprinted session identity and
+    // cannot satisfy requests that specify session identity or configuration.
     const cachedKey = this.sessionLangKey(languageId, session);
     const cached = this.connections.get(cachedKey);
-    if (session?.allowInstall !== false && cached && !(cached as any).closed) return cached;
+    const hasSessionOverrides = session && [session.descriptorId, session.serverId, session.role, session.settings,
+      session.initializationOptions, session.workspaceFolders, session.envOverlay].some((value) => value !== undefined);
+    if (session?.allowInstall !== false && !hasSessionOverrides && cached && !(cached as any).sessionKey && !(cached as any).closed) return cached;
     if (cached && (session?.allowInstall === false || (cached as any).closed)) {
       this.connections.delete(cachedKey);
     }
@@ -263,6 +281,7 @@ export class LSPManager {
       try {
         res = await withBudget(ensureLanguageServerAvailable(dummy, this.rootUri, { purpose }), 10000);
       } catch { res = null; }
+      if (this.isShutdown) return null;
       if (res && res.status === "available" && (res as unknown as { tier: string }).tier === "managed") {
         // Check if already in availableConfigs; if not, add and start
         const already = this.availableConfigs.some((c) => c.command === res.executable && JSON.stringify(c.args) === JSON.stringify(res.args));
@@ -282,23 +301,10 @@ export class LSPManager {
             ...(res.role !== undefined ? { role: res.role } : {}),
           });
         }
-        try {
-          const conn = new LSPConnection();
-          conn.languageIds = [languageId];
-          conn.descriptorId = res.descriptorId;
-          conn.name = basename(res.executable);
-          conn.projectRoot = canonicalProjectRoot(this.rootUri);
-          // Managed-install path carries the TLS semantic-only policy too,
-          // merged over the caller's session options so an explicit conflict
-          // throws instead of being silently dropped.
-          const managedInitOptions = this.effectiveInitOptions(res.descriptorId, res.executable, res.args, session?.initializationOptions as Record<string, unknown> | undefined);
-          await conn.start(res.executable, res.args, this.rootUri, {
-            ...(managedInitOptions !== undefined ? { initializationOptions: managedInitOptions } : {}),
-            workspaceFolders: [canonicalProjectRoot(this.rootUri)],
-          });
-          this.connections.set(languageId, conn);
-          return conn;
-        } catch (e) { if (e instanceof TlsSemanticOnlyConflictError) throw e; /* spawn failed after install */ }
+        return await this.startSession(languageId, {
+          command: res.executable, args: res.args, languageIds: [languageId],
+          descriptorId: res.descriptorId, ...(res.role !== undefined ? { role: res.role } : {}),
+        }, session);
       }
     } catch (e) { if (e instanceof TlsSemanticOnlyConflictError) throw e; /* ensure is best-effort */ }
     return null;
@@ -333,17 +339,44 @@ export class LSPManager {
 
   /** Start session: inject initOptions/folders into initialize, send didChangeConfiguration, replace stale fingerprint. */
   private async startSession(languageId: string, config: ServerConfig, session?: LspSessionOptions): Promise<LSPConnection | null> {
+    if (this.isShutdown) return null;
     const fp = this.fingerprintFor(languageId, config, session);
     const key = buildSessionKey(this.rootUri, fp);
+    const existing = sessionStore.get(key);
+    if (existing && !(existing.conn as any).closed) {
+      existing.lastUsed = Date.now();
+      return existing.conn;
+    }
+    const pending = pendingSessionStarts.get(key);
+    if (pending && !pending.manager.isShutdown) {
+      const conn = await pending.promise;
+      return this.isShutdown ? null : conn;
+    }
+    if (pendingSessionStarts.get(key) === pending) pendingSessionStarts.delete(key);
+    const starting = this.doStartSession(languageId, config, session, fp, key);
+    const pendingStart = { manager: this, promise: starting };
+    pendingSessionStarts.set(key, pendingStart);
+    try {
+      return await starting;
+    } finally {
+      if (pendingSessionStarts.get(key) === pendingStart) pendingSessionStarts.delete(key);
+    }
+  }
+
+  private async doStartSession(languageId: string, config: ServerConfig, session: LspSessionOptions | undefined, fp: ReturnType<LSPManager["fingerprintFor"]>, key: string): Promise<LSPConnection | null> {
     const canonical = canonicalProjectRoot(this.rootUri);
-    // Fingerprint replace: drop zero-lease stale sessions for same root+descriptor.
-    for (const [k, e] of [...sessionStore]) {
-      if (e.root === canonical && e.descriptorId === fp.descriptorId && k !== key && e.leases === 0) {
-        try { e.conn.shutdown(); } catch {}
-        sessionStore.delete(k);
+    // Fingerprint replace only when no acquireSession waiter may still need a
+    // just-published session to register its lease.
+    const acquisitionKey = `${canonical}::${fp.descriptorId}`;
+    if (!pendingSessionAcquisitions.has(acquisitionKey)) {
+      for (const [k, e] of [...sessionStore]) {
+        if (e.root === canonical && e.descriptorId === fp.descriptorId && k !== key && e.leases === 0) {
+          invalidateSession(k, e.conn);
+        }
       }
     }
     const conn = new LSPConnection();
+    this.pendingConnections.add(conn);
     conn.languageIds = config.languageIds;
     conn.descriptorId = fp.descriptorId;
     conn.name = basename(config.command);
@@ -357,19 +390,36 @@ export class LSPManager {
     // Initialize overrides travel as explicit start options: initialize is sent
     // through the connection's private requestNow path, which a public-request
     // wrapper can never intercept.
-    await conn.start(config.command, config.args, this.rootUri, {
-      env: fp.envOverlay,
-      ...(initOptions !== undefined ? { initializationOptions: initOptions } : {}),
-      workspaceFolders: folders,
-    });
+    try {
+      await conn.start(config.command, config.args, this.rootUri, {
+        env: fp.envOverlay,
+        sharingKey: key,
+        ...(initOptions !== undefined ? { initializationOptions: initOptions } : {}),
+        workspaceFolders: folders,
+      });
+    } catch (error) {
+      this.pendingConnections.delete(conn);
+      await shutdownConnectionWithCap(conn);
+      throw error;
+    }
+    if (this.isShutdown) {
+      this.pendingConnections.delete(conn);
+      return null;
+    }
     (conn as any).sessionInitOptions = initOptions;
     (conn as any).sessionSettings = fp.settings;
     (conn as any).sessionKey = key;
     if (fp.settings !== undefined) {
       try { await conn.notify("workspace/didChangeConfiguration", { settings: fp.settings }); } catch {}
     }
-    sessionStore.set(key, { conn, fingerprint: computeConfigFingerprint(fp), descriptorId: fp.descriptorId, root: canonical, leases: 0, lastUsed: Date.now() });
+    if (this.isShutdown) {
+      this.pendingConnections.delete(conn);
+      return null;
+    }
+    sessionStore.set(key, { conn, fingerprint: computeConfigFingerprint(fp), descriptorId: fp.descriptorId, root: canonical, leases: 0, lastUsed: Date.now(), owner: this });
+    scheduleIdleSweep();
     this.connections.set(this.sessionLangKey(languageId, session), conn);
+    this.pendingConnections.delete(conn);
     return conn;
   }
 
@@ -465,13 +515,20 @@ export class LSPManager {
   async workspaceSymbol(query: string): Promise<LSPWorkspaceSymbol[]> {
     await this.startAll();
     const allSymbols: LSPWorkspaceSymbol[] = [];
-    for (const conn of this.connections.values()) {
-      try {
-        const symbols = await conn.workspaceSymbol(query);
-        allSymbols.push(...symbols);
-      } catch {
-        // Individual server failure is non-fatal
+    // Reserve the whole fan-out up front. A slow first server must not let
+    // idle cleanup close the remaining servers before their turn.
+    const targets = [...new Set(this.connections.values())].map(conn => {
+      const key = (conn as LSPConnection & { sessionKey?: string }).sessionKey;
+      return { conn, key, lease: key ? acquireLease(key, conn) : null };
+    });
+    try {
+      for (const { conn, key, lease } of targets) {
+        if (key && !lease) continue;
+        try { allSymbols.push(...await conn.workspaceSymbol(query)); }
+        catch { /* Individual server failure is non-fatal. */ }
       }
+    } finally {
+      for (const { conn, key, lease } of targets) if (key && lease) releaseLease(key, conn);
     }
     return allSymbols;
   }
@@ -489,15 +546,42 @@ export class LSPManager {
   /** Get all open files across all connections */
   getAllOpenFiles(): string[] {
     const files: string[] = [];
-    for (const conn of this.connections.values()) {
+    for (const conn of new Set(this.connections.values())) {
       files.push(...conn.getOpenFilePaths());
     }
     return files;
   }
 
-  async shutdown(): Promise<void> {
-    const conns = [...new Set(this.connections.values())];
+  private shutdownPromise?: Promise<void>;
+
+  shutdown(): Promise<void> {
+    return this.shutdownPromise ??= this.closeOwnedConnections();
+  }
+
+  private async closeOwnedConnections(): Promise<void> {
+    this.isShutdown = true;
+    const ownedSessions = [...sessionStore.entries()].filter(([, entry]) => entry.owner === this);
+    const borrowedConnections = new Set(
+      [...sessionStore.values()]
+        .filter((entry) => entry.owner !== undefined && entry.owner !== this)
+        .map((entry) => entry.conn),
+    );
+    const legacyConnections = [...this.connections.values()].filter((conn) =>
+      !(conn as any).sessionKey && !borrowedConnections.has(conn),
+    );
+    const conns = [...new Set([
+      ...legacyConnections,
+      ...ownedSessions.map(([, entry]) => entry.conn),
+      ...this.pendingConnections,
+    ])];
+    for (const [key, entry] of sessionStore) {
+      if (entry.owner === this || (!entry.owner && conns.includes(entry.conn))) sessionStore.delete(key);
+    }
+    for (const [key, pending] of pendingSessionStarts) {
+      if (pending.manager === this && pendingSessionStarts.get(key) === pending) pendingSessionStarts.delete(key);
+    }
     this.connections.clear();
+    this.pendingConnections.clear();
     if (conns.length === 0) return;
     // Connections shut down concurrently: one stuck server must not delay the
     // others. The overall cap bounds the total wait even when every
@@ -525,9 +609,12 @@ export interface SessionEntry {
   root: string;
   leases: number;
   lastUsed: number;
+  owner?: LSPManager;
 }
 
 export const sessionStore = new Map<string, SessionEntry>();
+const pendingSessionStarts = new Map<string, { manager: LSPManager; promise: Promise<LSPConnection | null> }>();
+const pendingSessionAcquisitions = new Map<string, number>();
 
 /** Validate env overlay: declared string keys/values only (catalog has NO descriptor.environment). */
 export function validateEnvOverlay(input?: Record<string, string>): Record<string, string> {
@@ -546,18 +633,18 @@ export function readRequiredEnv(keys: string[]): Record<string, string | undefin
 }
 
 /** Acquire lease (inc use-count). */
-export function acquireLease(key: string): SessionEntry | null {
+export function acquireLease(key: string, expectedConn?: object): SessionEntry | null {
   const e = sessionStore.get(key);
-  if (!e) return null;
+  if (!e || (expectedConn && e.conn !== expectedConn)) return null;
   e.leases += 1;
   e.lastUsed = Date.now();
   return e;
 }
 
 /** Release lease (dec use-count). Runs a deferred explicit manager eviction once leases drain. */
-export function releaseLease(key: string): void {
+export function releaseLease(key: string, expectedConn?: object): void {
   const e = sessionStore.get(key);
-  if (!e) return;
+  if (!e || (expectedConn && e.conn !== expectedConn)) return;
   e.leases = Math.max(0, e.leases - 1);
   e.lastUsed = Date.now();
   maybeRunPendingManagerEviction(e.root);
@@ -565,18 +652,33 @@ export function releaseLease(key: string): void {
 
 /** Acquire request-scoped lease: getServer + inc. Caller must releaseLease in finally. */
 export async function acquireSession(root: string, languageId: string, opts?: LspSessionOptions): Promise<{ conn: LSPConnection; key: string } | null> {
-  const mgr = cachedManager(root);
-  const conn = await mgr.getServer(languageId, opts as any);
-  if (!conn) return null;
-  const key = (conn as any).sessionKey as string | undefined;
-  if (!key) {
-    // Strict callers require a real session-store lease. A keyless connection
-    // is a legacy eager session and is intentionally not a valid strict route.
-    if (opts?.allowInstall === false) return null;
-    return { conn, key: `${canonicalProjectRoot(root)}::${languageId}::legacy` };
+  const canonical = canonicalProjectRoot(root);
+  const acquisitionKey = opts?.descriptorId ? `${canonical}::${opts.descriptorId}` : undefined;
+  if (acquisitionKey) pendingSessionAcquisitions.set(acquisitionKey, (pendingSessionAcquisitions.get(acquisitionKey) ?? 0) + 1);
+  try {
+    const mgr = cachedManager(root);
+    const conn = await mgr.getServer(languageId, opts as any);
+    if (!conn) return null;
+    const key = (conn as any).sessionKey as string | undefined;
+    if (!key) {
+      // Strict callers require a real session-store lease. A keyless connection
+      // is a legacy eager session and is intentionally not a valid strict route.
+      if (opts?.allowInstall === false) return null;
+      return { conn, key: `${canonical}::${languageId}::legacy` };
+    }
+    if (!acquireLease(key, conn)) return null;
+    return { conn, key };
+  } finally {
+    if (acquisitionKey) {
+      const remaining = (pendingSessionAcquisitions.get(acquisitionKey) ?? 1) - 1;
+      if (remaining > 0) pendingSessionAcquisitions.set(acquisitionKey, remaining);
+      else {
+        pendingSessionAcquisitions.delete(acquisitionKey);
+        const current = [...sessionStore.values()].find((entry) => entry.root === canonical && entry.descriptorId === opts?.descriptorId);
+        if (current) invalidateStaleFingerprints(canonical, current.descriptorId, current.fingerprint);
+      }
+    }
   }
-  acquireLease(key);
-  return { conn, key };
 }
 
 export interface BoundSessionRegistration {
@@ -639,51 +741,61 @@ export async function acquireBoundSession(root: string, languageId: string, opts
   return Object.freeze(lease);
 }
 
+// One unref'd timer for the process, independent of language and workspace.
+let idleTimer: ReturnType<typeof setInterval> | undefined;
+function stopIdleSweep(): void {
+  clearInterval(idleTimer);
+  idleTimer = undefined;
+}
+
+function scheduleIdleSweep(): void {
+  if (idleTimer) return;
+  const configured = Number(process.env.PI_LSP_IDLE_MS);
+  const idleMs = Number.isSafeInteger(configured) && configured > 0 ? configured : 60_000;
+  idleTimer = setInterval(() => {
+    reapZeroLeaseSessions(idleMs);
+    if (!sessionStore.size) stopIdleSweep();
+  }, Math.min(5000, idleMs));
+  idleTimer.unref();
+}
+
 /** Reaper closes zero-lease sessions only; leased survivors stay alive. */
 export function reapZeroLeaseSessions(maxIdleMs = 60_000, now = Date.now()): string[] {
   const reaped: string[] = [];
   for (const [k, e] of [...sessionStore]) {
-    if (e.leases === 0 && now - e.lastUsed >= maxIdleMs) {
-      try { e.conn.shutdown(); } catch {}
-      sessionStore.delete(k);
+    if (e.leases === 0 && !e.conn.hasPendingRequests?.() && !pendingSessionAcquisitions.has(`${e.root}::${e.descriptorId}`) && now - e.lastUsed >= maxIdleMs) {
+      invalidateSession(k, e.conn);
       reaped.push(k);
     }
   }
   return reaped;
 }
 
-export function _clearSessionStore(): void { sessionStore.clear(); }
+export function _clearSessionStore(): void { stopIdleSweep(); sessionStore.clear(); }
 
 /** Precise invalidation: exact session key, or stale fingerprints for root+descriptor. */
-export function invalidateSession(key: string): void {
+export function invalidateSession(key: string, expectedConn?: LSPConnection): void {
   const e = sessionStore.get(key);
-  if (!e) return;
-  try { e.conn.shutdown(); } catch {}
+  if (!e || (expectedConn && e.conn !== expectedConn)) return;
   sessionStore.delete(key);
+  e.owner?.forgetConnection(e.conn);
+  for (const mgr of managerCache.values()) if (mgr !== e.owner) mgr.forgetConnection(e.conn);
+  void shutdownConnectionWithCap(e.conn);
 }
 
 export function invalidateStaleFingerprints(root: string, descriptorId: string, keepFingerprint: string): void {
   const canonical = canonicalProjectRoot(root);
   for (const [k, e] of [...sessionStore]) {
     if (e.root === canonical && e.descriptorId === descriptorId && e.fingerprint !== keepFingerprint && e.leases === 0) {
-      try { e.conn.shutdown(); } catch {}
-      sessionStore.delete(k);
+      invalidateSession(k, e.conn);
     }
   }
 }
 
-/** Nested roots: nearest ancestor dir containing any catalog marker wins; else canonical cwd. */
+/** Only language-specific markers inside the requested workspace may claim a file. */
 export function resolveSessionRoot(filePath: string, cwd: string): string {
-  const markers = new Set<string>();
-  for (const d of getActiveCatalog()) for (const m of d.rootMarkers) markers.add(m);
-  let dir: string | null = dirname(resolve(filePath));
-  while (dir) {
-    for (const m of markers) { try { if (existsSync(join(dir, m))) { try { return realpathSync(dir); } catch { return dir; } } } catch {} }
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return canonicalProjectRoot(cwd);
+  const boundary = canonicalProjectRoot(cwd);
+  return findProjectRootWithin(canonicalProjectRoot(resolve(cwd, filePath)), boundary) ?? boundary;
 }
 
 /** Manager for the nested root owning filePath. */
@@ -708,6 +820,7 @@ export async function prepareDocument(
 }
 
 export async function shutdownAllManagers(): Promise<void> {
+  stopIdleSweep();
   pendingManagerEvictions.clear();
   const managers = [...managerCache.values()];
   managerCache.clear();
@@ -737,19 +850,22 @@ export function managerLeaseCount(root: string): number {
   return n;
 }
 export function cachedManager(root: string): LSPManager {
+  root = canonicalProjectRoot(root);
   let mgr = managerCache.get(root);
   if (!mgr) {
     // Lease/idle-aware eviction: evict oldest ZERO-lease manager; leased managers
     // are never evicted. When every cached manager holds a lease, refuse eviction
     // and grow past the bound rather than killing a leased manager.
     if (managerCache.size >= MAX_MANAGER_CACHE_SIZE) {
-      const victim = managerAccessOrder.find((r) => managerLeaseCount(r) === 0);
+      const victim = managerAccessOrder.find((r) => !managerCache.get(r)?.busy && managerLeaseCount(r) === 0);
       if (victim) {
         const oldMgr = managerCache.get(victim);
         if (oldMgr) { oldMgr.shutdown().catch(() => {}); }
-        managerCache.delete(victim);
-        const vi = managerAccessOrder.indexOf(victim);
-        if (vi !== -1) managerAccessOrder.splice(vi, 1);
+        if (managerCache.get(victim) === oldMgr) {
+          managerCache.delete(victim);
+          const vi = managerAccessOrder.indexOf(victim);
+          if (vi !== -1) managerAccessOrder.splice(vi, 1);
+        }
       }
     }
     mgr = new LSPManager(root);
@@ -764,7 +880,7 @@ export function cachedManager(root: string): LSPManager {
   return mgr;
 }
 export function invalidateResolvedServerCacheForRoot(root: string): void {
-  const prefix = `${root}:`;
+  const prefix = `${canonicalProjectRoot(root)}:`;
   for (const key of [...resolvedServerCache.keys()]) {
     if (key.startsWith(prefix)) resolvedServerCache.delete(key);
   }
@@ -774,7 +890,7 @@ export function invalidateResolvedServerCacheForRoot(root: string): void {
 }
 
 /** Canonical roots with a deferred explicit eviction: honored once leases drain to zero. */
-const pendingManagerEvictions = new Set<string>();
+const pendingManagerEvictions = new Map<string, string>();
 
 /** True when an explicit eviction for root was refused (leased) and is still deferred. */
 export function isManagerEvictionPending(root: string): boolean {
@@ -787,30 +903,35 @@ function maybeRunPendingManagerEviction(rootCanonical: string): void {
   let remaining = 0;
   for (const e of sessionStore.values()) if (e.root === rootCanonical) remaining += e.leases;
   if (remaining > 0) return;
-  const victim = [...managerCache.keys()].find((k) => canonicalProjectRoot(k) === rootCanonical);
+  const victim = pendingManagerEvictions.get(rootCanonical);
   if (victim === undefined) { pendingManagerEvictions.delete(rootCanonical); return; }
   void (async () => {
     const mgr = managerCache.get(victim);
     try { await mgr?.shutdown(); } catch { /* best effort */ }
-    managerCache.delete(victim);
-    const idx = managerAccessOrder.indexOf(victim);
-    if (idx !== -1) managerAccessOrder.splice(idx, 1);
+    if (managerCache.get(victim) === mgr) {
+      managerCache.delete(victim);
+      const idx = managerAccessOrder.indexOf(victim);
+      if (idx !== -1) managerAccessOrder.splice(idx, 1);
+    }
     pendingManagerEvictions.delete(rootCanonical);
   })();
 }
 
 export async function evictManagerForRoot(root: string): Promise<boolean> {
+  root = canonicalProjectRoot(root);
   const mgr = managerCache.get(root);
   if (!mgr) { pendingManagerEvictions.delete(canonicalProjectRoot(root)); return true; }
   if (managerLeaseCount(root) > 0) {
     // Leased: never kill in-flight work — defer until leases drain to zero.
-    pendingManagerEvictions.add(canonicalProjectRoot(root));
+    pendingManagerEvictions.set(canonicalProjectRoot(root), root);
     return false;
   }
   pendingManagerEvictions.delete(canonicalProjectRoot(root));
   try { await mgr.shutdown(); } catch { /* best effort */ }
-  managerCache.delete(root);
-  const idx = managerAccessOrder.indexOf(root);
-  if (idx !== -1) managerAccessOrder.splice(idx, 1);
+  if (managerCache.get(root) === mgr) {
+    managerCache.delete(root);
+    const idx = managerAccessOrder.indexOf(root);
+    if (idx !== -1) managerAccessOrder.splice(idx, 1);
+  }
   return true;
 }

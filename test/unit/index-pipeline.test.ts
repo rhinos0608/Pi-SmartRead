@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { GUARD_HINT_DEEP_SEARCH } from "../../src/runtime/bash-context-guard.js";
 import { setupExtension, type IndexHarness } from "./index-fixture.js";
-import { changedPathsFromDetails, __setBashMisuseHintDetectorForTests } from "../../src/extension-result-pipeline.js";
+import {
+  changedPathsFromDetails,
+  __setBashMisuseHintDetectorForTests,
+  handleToolCall,
+  handleToolResult,
+} from "../../src/extension-result-pipeline.js";
+import { createActivationState, registerAdvisorySessionReset } from "../../src/extension-lifecycle.js";
+import { detectBashMisuseHintWithId } from "../../src/runtime/bash-misuse-hint.js";
 
 let harness: IndexHarness;
 
@@ -444,11 +451,12 @@ describe("index extension result pipeline", () => {
 });
 
 describe("bash misuse hint footer", () => {
-  // Contract mirror: the real detector returns the fully formatted footer verbatim.
+  // Contract mirror: the real detector returns a stable semantic id plus the
+  // fully formatted footer verbatim.
   const STUB_HINT = "\n\n[SmartRead hint] prefer the read tool over cat for file reads.";
 
   beforeEach(() => {
-    __setBashMisuseHintDetectorForTests(() => STUB_HINT);
+    __setBashMisuseHintDetectorForTests(() => ({ id: "test.stub", text: STUB_HINT }));
   });
 
   afterEach(() => {
@@ -567,5 +575,230 @@ describe("bash misuse hint footer", () => {
       if (prev === undefined) delete process.env.PI_SMARTREAD_BASH_MISUSE_HINTS;
       else process.env.PI_SMARTREAD_BASH_MISUSE_HINTS = prev;
     }
+  });
+
+  it("dedupes one hint per category id per session", async () => {
+    const { handlers } = await setupExtension();
+    const first = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-dedup-1",
+      input: { command: "cat src/a.ts" },
+      content: [{ type: "text", text: "a" }],
+    });
+    expect(hintItems(first)).toHaveLength(1);
+    // Same category id from a different command: suppressed, output untouched.
+    const second = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-dedup-2",
+      input: { command: "cat src/b.ts" },
+      content: [{ type: "text", text: "b" }],
+    });
+    expect(second).toBeUndefined();
+  });
+
+  it("distinct category ids each fire once within the session", async () => {
+    __setBashMisuseHintDetectorForTests((command) => ({
+      id: command === "rg x" ? "cat-a" : "grep-b",
+      text: STUB_HINT,
+    }));
+    const { handlers } = await setupExtension();
+    const a = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-two-ids-1",
+      input: { command: "cat src/a.ts" },
+      content: [{ type: "text", text: "a" }],
+    });
+    expect(hintItems(a)).toHaveLength(1);
+    const b = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-two-ids-2",
+      input: { command: "rg x" },
+      content: [{ type: "text", text: "b" }],
+    });
+    expect(hintItems(b)).toHaveLength(1);
+    // Both ids exhausted now.
+    const c = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-two-ids-3",
+      input: { command: "cat src/c.ts" },
+      content: [{ type: "text", text: "c" }],
+    });
+    expect(c).toBeUndefined();
+  });
+
+  it("malformed detector results are ignored (fail closed)", async () => {
+    __setBashMisuseHintDetectorForTests(() => ({ id: 42, text: STUB_HINT } as never));
+    const { handlers } = await setupExtension();
+    const result = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-malformed",
+      input: { command: "cat src/a.ts" },
+      content: [{ type: "text", text: "a" }],
+    });
+    expect(result).toBeUndefined();
+  });
+
+  it("stdout containing the hint marker substring does not suppress the real hint", async () => {
+    const real = detectBashMisuseHintWithId("cat src/a.ts")!;
+    __setBashMisuseHintDetectorForTests(() => real);
+    const { handlers } = await setupExtension();
+    const result = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-contaminated",
+      input: { command: "cat notes.md" },
+      content: [{ type: "text", text: "# notes\n[SmartRead hint] this line is file content, not a SmartRead footer" }],
+    });
+    expect(result).toBeDefined();
+    expect(result.content[0].text).toContain("this line is file content");
+    expect(result.content[result.content.length - 1].text).toBe(real.text);
+  });
+
+  it("a genuine dedicated footer already in content still suppresses re-append", async () => {
+    // The id has not been shown yet, so only the exact-footer guard can suppress.
+    const real = detectBashMisuseHintWithId("rg foo")!;
+    __setBashMisuseHintDetectorForTests(() => real);
+    const { handlers } = await setupExtension();
+    const result = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-real-footer",
+      input: { command: "rg foo src" },
+      content: [{ type: "text", text: real.text }],
+    });
+    expect(result).toBeUndefined();
+  });
+
+  it("grep low-result hint fires once per session", async () => {
+    const { handlers } = await setupExtension();
+    const grepEvent = (toolCallId: string) => ({
+      toolName: "grep",
+      toolCallId,
+      input: { pattern: "zzz" },
+      content: [{ type: "text", text: "No matches found" }],
+    });
+    const first = await handlers.tool_result!(grepEvent("grep-low-1"));
+    expect((first?.content ?? []).some((c: any) => typeof c.text === "string" && c.text.includes("[hint] Low result count"))).toBe(true);
+    const second = await handlers.tool_result!(grepEvent("grep-low-2"));
+    expect((second?.content ?? []).some((c: any) => typeof c.text === "string" && c.text.includes("[hint] Low result count"))).toBe(false);
+  });
+});
+
+describe("bash hint session budget through the real pipeline", () => {
+  // Drives the real lifecycle functions (registerAdvisorySessionReset) and the
+  // real result pipeline (handleToolResult) with a fake Pi host + session
+  // manager backed by an in-memory entry list.
+  const STUB = "\n\n[SmartRead hint] test footer for session-budget persistence.";
+
+  beforeEach(() => {
+    __setBashMisuseHintDetectorForTests(() => ({ id: "test.stub", text: STUB }));
+  });
+
+  afterEach(() => {
+    __setBashMisuseHintDetectorForTests(null);
+  });
+
+  function bashEvent(toolCallId: string, command = "cat src/a.ts") {
+    return {
+      toolName: "bash",
+      toolCallId,
+      input: { command },
+      content: [{ type: "text", text: "contents" }],
+    };
+  }
+
+  function fakePi(opts: { throwAppend?: boolean } = {}) {
+    const handlers: Record<string, (event: unknown, ctx?: unknown) => unknown> = {};
+    const entries: Array<Record<string, unknown>> = [];
+    const appended: Array<{ customType: string; data: unknown }> = [];
+    const pi = {
+      on: (event: string, handler: (event: unknown, ctx?: unknown) => unknown) => {
+        handlers[event] = handler;
+      },
+      appendEntry: (customType: string, data: unknown) => {
+        if (opts.throwAppend) throw new Error("session write failed");
+        appended.push({ customType, data });
+        entries.push({ type: "custom", customType, data });
+      },
+    };
+    return { pi, handlers, entries, appended };
+  }
+
+  function sessionCtx(entries: Array<Record<string, unknown>>, sessionId: string) {
+    return { sessionManager: { getSessionId: () => sessionId, getEntries: () => entries } };
+  }
+
+  it("persists the emitted id only when the hint was actually appended", async () => {
+    const { pi, handlers, appended, entries } = fakePi();
+    const state = createActivationState();
+    registerAdvisorySessionReset(pi as never, state);
+    handlers.session_start!({ reason: "startup" }, sessionCtx(entries, "sess-A"));
+
+    const first = await handleToolResult(state, bashEvent("pb-1"));
+    expect(first).toBeDefined();
+    expect(first.content[first.content.length - 1].text).toBe(STUB);
+    expect(appended).toEqual([
+      { customType: "smartread.hint-budget", data: { sessionId: "sess-A", hintId: "test.stub" } },
+    ]);
+
+    // Dedup suppresses the repeat: no second entry, output untouched.
+    const second = await handleToolResult(state, bashEvent("pb-2"));
+    expect(second).toBeUndefined();
+    expect(appended).toHaveLength(1);
+  });
+
+  it("same session id keeps its budget across reload/resume; new/fork ids get fresh budgets", async () => {
+    const { pi, handlers, entries } = fakePi();
+    const state = createActivationState();
+    registerAdvisorySessionReset(pi as never, state);
+    const ctxA = sessionCtx(entries, "sess-A");
+    handlers.session_start!({ reason: "startup" }, ctxA);
+    expect(await handleToolResult(state, bashEvent("pb-r1"))).toBeDefined();
+
+    // Reload of the SAME session id: budget retained, repeat suppressed.
+    handlers.session_start!({ reason: "reload" }, ctxA);
+    expect(await handleToolResult(state, bashEvent("pb-r2"))).toBeUndefined();
+
+    // New session id with the parent's entries copied in: fresh budget.
+    const ctxB = sessionCtx(entries, "sess-B");
+    handlers.session_start!({ reason: "new" }, ctxB);
+    expect(await handleToolResult(state, bashEvent("pb-n1"))).toBeDefined();
+
+    // Fork with copied entries (tagged sess-A/sess-B): distinct budget fires.
+    const ctxF = sessionCtx(entries, "sess-F");
+    handlers.session_start!({ reason: "fork" }, ctxF);
+    expect(await handleToolResult(state, bashEvent("pb-f1"))).toBeDefined();
+
+    // Switch back to sess-A: its original budget is retained.
+    handlers.session_start!({ reason: "resume" }, ctxA);
+    expect(await handleToolResult(state, bashEvent("pb-back"))).toBeUndefined();
+  });
+
+  it("throwing appendEntry fails open: hint still appended, output otherwise unchanged", async () => {
+    const { pi, handlers, entries } = fakePi({ throwAppend: true });
+    const state = createActivationState();
+    registerAdvisorySessionReset(pi as never, state);
+    handlers.session_start!({ reason: "startup" }, sessionCtx(entries, "sess-A"));
+    const result = await handleToolResult(state, bashEvent("pb-throw"));
+    expect(result).toBeDefined();
+    expect(result.content[result.content.length - 1].text).toBe(STUB);
+    // In-memory dedup still applies within the activation.
+    expect(await handleToolResult(state, bashEvent("pb-throw-2"))).toBeUndefined();
+  });
+
+  it("doom-loop diagnostic is preserved alongside hint dedup", async () => {
+    const { pi, handlers, entries } = fakePi();
+    const state = createActivationState();
+    registerAdvisorySessionReset(pi as never, state);
+    handlers.session_start!({ reason: "startup" }, sessionCtx(entries, "sess-D"));
+
+    let last: any;
+    for (let i = 1; i <= 3; i++) {
+      // Mirror the tool_call registration the host makes before execution.
+      handleToolCall(state, { toolName: "bash", toolCallId: `doom-${i}`, input: { command: "rg foo src" } });
+      last = await handleToolResult(state, bashEvent(`doom-${i}`, "rg foo src"));
+    }
+    // The hint fires only once (dedup), but the genuine doom warning still fires.
+    expect(last).toBeDefined();
+    expect(last.content[0].text).toContain("REPEATED-CALL WARNING");
+    expect(last.content.filter((c: any) => typeof c.text === "string" && c.text.includes("[SmartRead hint]")).length).toBe(0);
   });
 });

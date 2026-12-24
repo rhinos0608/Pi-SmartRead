@@ -4,6 +4,7 @@ import "./mcp-registry.js"; // registers skill, graph_mutate, git_notes with Too
 import {
   bindEvidenceResolverSync,
   createActivationState,
+  registerAdvisorySessionReset,
   registerShutdownHandler,
   startFileWatcher,
 } from "./extension-lifecycle.js";
@@ -80,6 +81,9 @@ export default async function (pi: ExtensionAPI) {
 
   // Language servers are long-lived; stop them on session_shutdown.
   registerShutdownHandler(pi, state);
+
+  // Advisory hint dedup is session-scoped: reset on session start/shutdown.
+  registerAdvisorySessionReset(pi, state);
 
   // ── Event hooks (ordered result pipeline) ────────────────────────
 

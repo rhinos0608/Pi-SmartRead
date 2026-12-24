@@ -75,13 +75,26 @@ describe.skipIf(!REAL_LSP_ENABLED)("RS4 real-server rust-analyzer", () => {
     // Over `add` call in main (0-based line 5): `println!("{}", add(40, 2));`.
     const deadline = Date.now() + 45_000;
     let h: unknown = null;
+    let timeout: Error | undefined;
     while (Date.now() < deadline) {
-      const cur = await s.conn.hover(p.mainFile, 5, 18);
+      // Column 20 is inside "add". During crate loading rust-analyzer may
+      // invalidate a snapshot before the response arrives (ContentModified).
+      const cur = await s.conn.hover(p.mainFile, 5, 20).catch((error: unknown) => {
+        if ((error as { code?: number })?.code === -32801) return null;
+        // Keep the existing readiness deadline even when an individual
+        // cold-start request times out. Persistent timeouts must still fail.
+        if (error instanceof Error && error.name === "LspRequestTimeoutError") {
+          timeout = error;
+          return null;
+        }
+        throw error;
+      });
       if (cur && JSON.stringify(cur).length > 20) { h = cur; break; }
       h = cur;
       await new Promise((r) => setTimeout(r, 1000));
     }
     if (h === null || JSON.stringify(h).length <= 20) {
+      if (timeout) throw timeout;
       ctx.skip("no hover contents yet — server still indexing, not a pass");
       return;
     }

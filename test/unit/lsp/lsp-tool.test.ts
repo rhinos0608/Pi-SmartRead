@@ -196,4 +196,11 @@ describe("lsp-tool", () => {
     expect(LSP_DESCRIPTION).toMatch(/semantic-only/i);
     expect(LSP_DESCRIPTION).toMatch(/readiness/i);
   });
+
+  it("description gives actionable pathless workspaceSymbols/sessionStatus guidance without claiming empty proves absence", () => {
+    expect(LSP_DESCRIPTION).toMatch(/pathless workspaceSymbols\/sessionStatus/i);
+    expect(LSP_DESCRIPTION).toMatch(/returned server\.projectRoot/i);
+    expect(LSP_DESCRIPTION).toMatch(/explicit server/i);
+    expect(LSP_DESCRIPTION).toMatch(/empty.*not proof of absence/i);
+  });
 });

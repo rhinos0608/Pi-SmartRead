@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { Writable } from "node:stream";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -206,13 +207,202 @@ describe("document sync openClose/change dimensions", () => {
     await conn.didClose(filePath);
     proc.stdin.write.mockClear();
     const r2 = await conn.prepareDocument(filePath, "v2");
-    expect(r2.version).toBe(1);
+    expect(r2.version).toBeGreaterThan(2);
     expect(conn.getDocumentReceipt(filePath)).toEqual(r2);
 
     const msgs = writtenMessages(proc);
     const open = msgs.find((m) => m.method === "textDocument/didOpen");
     expect(open).toBeDefined();
     expect(open?.params.textDocument.text).toBe("v2");
+  });
+
+  it("opt-in recovery closes uncertain state before fresh didOpen after failed initial open", async () => {
+    const { conn, proc } = await makeConnection({ textDocumentSync: 1 }, root);
+    const filePath = join(root, "recover-initial.ts");
+    proc.stdin.write.mockImplementationOnce((_data: string, ...rest: unknown[]) => {
+      const cb = rest.find((r) => typeof r === "function") as ((err?: Error | null) => void) | undefined;
+      queueMicrotask(() => cb?.(new Error("initial open failed")));
+      return true;
+    });
+    await expect(conn.prepareDocument(filePath, "v1")).rejects.toThrow("initial open failed");
+
+    proc.stdin.write.mockClear();
+    const receipt = await conn.prepareDocument(filePath, "v2", { recoverUncertain: true });
+    expect(receipt.version).toBeGreaterThan(1); // The failed open may have reached the server.
+    expect(writtenMessages(proc).map((message) => message.method)).toEqual([
+      "textDocument/didClose",
+      "textDocument/didOpen",
+    ]);
+    expect(writtenMessages(proc)[1]?.params.textDocument.text).toBe("v2");
+  });
+
+  it("explicit close preserves attempted versions after an uncertain update", async () => {
+    const { conn, proc } = await makeConnection({ textDocumentSync: 1 }, root);
+    const filePath = join(root, "uncertain-explicit-close.ts");
+    const initial = await conn.prepareDocument(filePath, "v1");
+    proc.stdin.write.mockClear();
+    proc.stdin.write.mockImplementationOnce((_data: string, ...rest: unknown[]) => {
+      const cb = rest.find((r) => typeof r === "function") as ((err?: Error | null) => void) | undefined;
+      queueMicrotask(() => cb?.(new Error("update failed")));
+      return true;
+    });
+    await expect(conn.prepareDocument(filePath, "v2")).rejects.toThrow("update failed");
+
+    await conn.didClose(filePath);
+    const reopened = await conn.prepareDocument(filePath, "v3");
+    expect(reopened.version).toBeGreaterThan(2);
+
+    sendToStdout(proc, {
+      jsonrpc: "2.0", method: "textDocument/publishDiagnostics",
+      params: { uri: initial.uri, diagnostics: [], version: 2 },
+    });
+    expect(conn.getDiagnosticsBroker().readPush(filePath).confirmed).toBe(false);
+    sendToStdout(proc, {
+      jsonrpc: "2.0", method: "textDocument/publishDiagnostics",
+      params: { uri: reopened.uri, diagnostics: [], version: reopened.version },
+    });
+    expect(conn.getDiagnosticsBroker().readPush(filePath).confirmed).toBe(true);
+  });
+
+  it("opt-in recovery closes uncertain state before fresh didOpen after failed update", async () => {
+    const { conn, proc } = await makeConnection({ textDocumentSync: 1 }, root);
+    const filePath = join(root, "recover-update.ts");
+    await conn.prepareDocument(filePath, "v1");
+    proc.stdin.write.mockClear();
+    proc.stdin.write.mockImplementationOnce((_data: string, ...rest: unknown[]) => {
+      const cb = rest.find((r) => typeof r === "function") as ((err?: Error | null) => void) | undefined;
+      queueMicrotask(() => cb?.(new Error("update failed")));
+      return true;
+    });
+    await expect(conn.prepareDocument(filePath, "v2")).rejects.toThrow("update failed");
+
+    proc.stdin.write.mockClear();
+    const receipt = await conn.prepareDocument(filePath, "v3", { recoverUncertain: true });
+    const broker = conn.getDiagnosticsBroker();
+    const publish = (version?: number) => sendToStdout(proc, {
+      jsonrpc: "2.0", method: "textDocument/publishDiagnostics",
+      params: { uri: receipt.uri, diagnostics: [], version },
+    });
+    for (const version of [1, 2, undefined]) {
+      publish(version);
+      expect(broker.readPush(filePath).confirmed).toBe(false);
+    }
+    expect(receipt.version).toBeGreaterThan(2);
+    publish(receipt.version);
+    expect(broker.readPush(filePath).confirmed).toBe(true);
+    expect(writtenMessages(proc).map((message) => message.method)).toEqual([
+      "textDocument/didClose",
+      "textDocument/didOpen",
+    ]);
+    expect(writtenMessages(proc)[1]?.params.textDocument.text).toBe("v3");
+  });
+
+  it("reads disk after uncertain-state recovery before reopening", async () => {
+    const { conn, proc } = await makeConnection({ textDocumentSync: 1 }, root);
+    const filePath = join(root, "recover-latest-disk.ts");
+    // Establish the same real path before the first open, including on symlinked temp dirs.
+    writeFileSync(filePath, "v1");
+    await conn.prepareDocument(filePath, "v1");
+    proc.stdin.write.mockClear();
+    proc.stdin.write.mockImplementationOnce((_data: string, ...rest: unknown[]) => {
+      const cb = rest.find((r) => typeof r === "function") as ((err?: Error | null) => void) | undefined;
+      queueMicrotask(() => cb?.(new Error("update failed")));
+      return true;
+    });
+    await expect(conn.prepareDocument(filePath, "v2")).rejects.toThrow("update failed");
+    proc.stdin.write.mockClear();
+
+    writeFileSync(filePath, "v2");
+    let finishClose!: (error?: Error | null) => void;
+    let notifyWriteAssigned!: () => void;
+    const writeAssigned = new Promise<void>((resolveWrite) => { notifyWriteAssigned = resolveWrite; });
+    proc.stdin.holdNextWrite = (complete) => { finishClose = complete; notifyWriteAssigned(); };
+    const recovery = conn.prepareDocument(filePath, undefined, { recoverUncertain: true });
+    await writeAssigned;
+    writeFileSync(filePath, "v3");
+    finishClose(null);
+
+    const receipt = await recovery;
+    const open = writtenMessages(proc).find((message) => message.method === "textDocument/didOpen");
+    expect(writtenMessages(proc).map(m => m.method)).toEqual(["textDocument/didClose", "textDocument/didOpen"]);
+    expect(open?.params.textDocument.text).toBe("v3");
+    expect(receipt.textHash).toBe(createHash("sha256").update("v3").digest("hex"));
+    expect(conn.getDocumentReceipt(filePath)).toEqual(receipt);
+  });
+
+  it("recovery remains uncertain when didClose callback fails or is aborted", async () => {
+    const { conn, proc } = await makeConnection({ textDocumentSync: 1 }, root);
+    const failedInitialPath = join(root, "recover-close-fails.ts");
+    proc.stdin.write.mockImplementationOnce((_data: string, ...rest: unknown[]) => {
+      const cb = rest.find((r) => typeof r === "function") as ((err?: Error | null) => void) | undefined;
+      queueMicrotask(() => cb?.(new Error("initial open failed")));
+      return true;
+    });
+    await expect(conn.prepareDocument(failedInitialPath, "v1")).rejects.toThrow("initial open failed");
+    proc.stdin.write.mockImplementationOnce((_data: string, ...rest: unknown[]) => {
+      const cb = rest.find((r) => typeof r === "function") as ((err?: Error | null) => void) | undefined;
+      queueMicrotask(() => cb?.(new Error("didClose failed")));
+      return true;
+    });
+    await expect(conn.prepareDocument(failedInitialPath, "v2", { recoverUncertain: true }))
+      .rejects.toThrow("didClose failed");
+    expect(conn.getDocumentStore().get(failedInitialPath)?.uncertain).toBe(true);
+
+    const abortedPath = join(root, "recover-close-aborted.ts");
+    proc.stdin.write.mockImplementationOnce((_data: string, ...rest: unknown[]) => {
+      const cb = rest.find((r) => typeof r === "function") as ((err?: Error | null) => void) | undefined;
+      queueMicrotask(() => cb?.(new Error("initial open failed")));
+      return true;
+    });
+    await expect(conn.prepareDocument(abortedPath, "v1")).rejects.toThrow("initial open failed");
+    let finishClose!: (error?: Error | null) => void;
+    let notifyWriteAssigned!: () => void;
+    const writeAssigned = new Promise<void>((resolveWrite) => { notifyWriteAssigned = resolveWrite; });
+    proc.stdin.holdNextWrite = (complete) => { finishClose = complete; notifyWriteAssigned(); };
+    const abort = new AbortController();
+    const recovery = conn.prepareDocument(abortedPath, "v2", { recoverUncertain: true, signal: abort.signal });
+    await writeAssigned;
+    abort.abort();
+    await expect(recovery).rejects.toThrow(LspRequestCancelledError);
+    finishClose(null);
+    expect(conn.getDocumentStore().get(abortedPath)?.uncertain).toBe(true);
+  });
+
+  it("rechecks sync configuration after didClose and keeps state uncertain on drift", async () => {
+    const { conn, proc } = await makeConnection({ textDocumentSync: 1 }, root);
+    const filePath = join(root, "recover-config-drift.ts");
+    proc.stdin.write.mockImplementationOnce((_data: string, ...rest: unknown[]) => {
+      const cb = rest.find((r) => typeof r === "function") as ((err?: Error | null) => void) | undefined;
+      queueMicrotask(() => cb?.(new Error("initial open failed")));
+      return true;
+    });
+    await expect(conn.prepareDocument(filePath, "v1")).rejects.toThrow("initial open failed");
+
+    let finishClose!: (error?: Error | null) => void;
+    let notifyWriteAssigned!: () => void;
+    const writeAssigned = new Promise<void>((resolveWrite) => { notifyWriteAssigned = resolveWrite; });
+    proc.stdin.holdNextWrite = (complete) => { finishClose = complete; notifyWriteAssigned(); };
+    const recovery = conn.prepareDocument(filePath, "v2", { recoverUncertain: true });
+    await writeAssigned;
+    (conn as any).advertisedSyncConfig = { openClose: true, change: "incremental" };
+    finishClose(null);
+    await expect(recovery).rejects.toThrow(/configuration changed/);
+    expect(conn.getDocumentStore().get(filePath)?.uncertain).toBe(true);
+    expect(writtenMessages(proc).map((message) => message.method)).toEqual([
+      "textDocument/didOpen",
+      "textDocument/didClose",
+    ]);
+  });
+
+  it("preserves numeric JSON-RPC server error code without exposing raw data", async () => {
+    const { conn, proc } = await makeConnection({ textDocumentSync: 1 }, root);
+    const request = conn.request("workspace/symbol", { query: "typed-error" });
+    const sent = writtenMessages(proc).find((message) => message.method === "workspace/symbol");
+    expect(sent?.id).toBeTypeOf("number");
+    sendToStdout(proc, { jsonrpc: "2.0", id: sent?.id, error: { code: -32801, message: "modified", data: { private: true } } });
+    const error = await request.catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ code: -32801 });
+    expect(error).not.toHaveProperty("data");
   });
 
   it("callback deferred success: resolves when callback fires with valid receipt", async () => {

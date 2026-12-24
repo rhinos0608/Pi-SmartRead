@@ -76,11 +76,11 @@ describe.skipIf(!REAL_LSP_ENABLED)("RS5 real-server clangd", () => {
     const s = await startRealServer({ command: usable, args: ["--background-index=false"], root: p.root });
     servers.push(s);
     await s.conn.prepareDocument(p.mainFile);
-    // Over `add` call in main (0-based line 6): `std::cout << add(40, 2) << std::endl;`.
+    // Over `add` call in main (0-based line 7): `std::cout << add(40, 2) << std::endl;`.
     const deadline = Date.now() + 30_000;
     let h: unknown = null;
     while (Date.now() < deadline) {
-      const cur = await s.conn.hover(p.mainFile, 6, 18);
+      const cur = await s.conn.hover(p.mainFile, 7, 18);
       if (cur && JSON.stringify(cur).length > 20) { h = cur; break; }
       h = cur;
       await new Promise((r) => setTimeout(r, 1000));

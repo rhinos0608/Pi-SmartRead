@@ -517,6 +517,24 @@ It does not restrict direct reads.
 
 ## Language servers
 
+Pi sessions, subagents and MCP processes on the same machine reuse a
+server when the canonical project root, descriptor and effective configuration
+match. Implicit read-only file requests use the nearest language-specific
+project marker within the workspace. An explicit workspace takes precedence.
+SmartRead uses a local broker for each matching server configuration. Each
+client keeps its own request IDs, cancellation and document lifetime. Identical
+open files share diagnostics. Opening an unsaved snapshot or changing a file
+moves that client to a private server for the rest of the connection. This can
+temporarily increase memory use. The last client to disconnect releases the
+server. Set `PI_LSP_SHARED=0` before launching Pi to use independent servers.
+Restart existing Pi processes to pick up changes.
+
+Idle servers shut down after 60 seconds by default, checked every five
+seconds. Set `PI_LSP_IDLE_MS` to a positive integer in milliseconds to tune
+the idle period. Leased sessions and pending requests are protected. The next
+file request starts the server again. For a follow-up that requires a live
+session, repeat the original file request if the server has expired.
+
 SmartRead starts and manages language-server processes itself. To pick a
 server for a file, it tries these sources in order:
 

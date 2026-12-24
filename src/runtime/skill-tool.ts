@@ -3,13 +3,7 @@ import type { Dirent } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { Type } from "@sinclair/typebox";
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-
-interface SkillFrontmatter {
-  name?: string;
-  description?: string;
-  disableModelInvocation?: boolean;
-}
+import { getAgentDir, parseFrontmatter, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 interface SkillEntry {
   name: string;
@@ -49,25 +43,6 @@ export type SkillToolInput = {
   includeHidden?: boolean;
   cwd?: string;
 };
-
-function parseFrontmatter(raw: string): SkillFrontmatter {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(raw);
-  if (!match) return {};
-
-  const frontmatter: SkillFrontmatter = {};
-  for (const line of match[1]!.split(/\r?\n/)) {
-    const separator = line.indexOf(":");
-    if (separator < 0) continue;
-    const key = line.slice(0, separator).trim();
-    const value = line.slice(separator + 1).trim().replace(/^['"]|['"]$/g, "");
-    if (key === "name") frontmatter.name = value;
-    if (key === "description") frontmatter.description = value;
-    if (key === "disable-model-invocation") {
-      frontmatter.disableModelInvocation = value === "true" || value === "yes" || value === "1";
-    }
-  }
-  return frontmatter;
-}
 
 function findGitRoot(cwd: string): string | undefined {
   let current = path.resolve(cwd);
@@ -112,7 +87,7 @@ function resolveConfiguredPath(rawPath: string, baseDir: string): string {
 
 function discoverRoots(cwd: string, diagnostics: SkillDiagnostic[]): Array<{ dir: string; source: string; includeRootFiles: boolean }> {
   const roots: Array<{ dir: string; source: string; includeRootFiles: boolean }> = [
-    { dir: path.join(homedir(), ".pi", "agent", "skills"), source: "global:.pi", includeRootFiles: true },
+    { dir: path.join(getAgentDir(), "skills"), source: "global:.pi", includeRootFiles: true },
     { dir: path.join(homedir(), ".agents", "skills"), source: "global:.agents", includeRootFiles: false },
   ];
 
@@ -139,7 +114,7 @@ function discoverRoots(cwd: string, diagnostics: SkillDiagnostic[]): Array<{ dir
     }
   }
 
-  for (const settingsPath of [path.join(homedir(), ".pi", "agent", "settings.json"), ...ancestors.map((dir) => path.join(dir, ".pi", "settings.json"))]) {
+  for (const settingsPath of [path.join(getAgentDir(), "settings.json"), ...ancestors.map((dir) => path.join(dir, ".pi", "settings.json"))]) {
     const baseDir = path.dirname(settingsPath);
     for (const skillPath of readSettingsSkillPaths(settingsPath, diagnostics)) {
       roots.push({ dir: resolveConfiguredPath(skillPath, baseDir), source: "settings", includeRootFiles: true });
@@ -152,16 +127,18 @@ function discoverRoots(cwd: string, diagnostics: SkillDiagnostic[]): Array<{ dir
 function loadSkillFile(filePath: string, source: string, diagnostics: SkillDiagnostic[]): SkillEntry | undefined {
   try {
     const raw = readFileSync(filePath, "utf-8");
-    const frontmatter = parseFrontmatter(raw);
-    if (!frontmatter.description?.trim()) return undefined;
+    const { frontmatter } = parseFrontmatter(raw);
+    const description = typeof frontmatter.description === "string" ? frontmatter.description.replace(/\s+/g, " ").trim() : "";
+    if (!description) return undefined;
+    const hidden = frontmatter["disable-model-invocation"];
     const baseDir = path.dirname(filePath);
     return {
-      name: frontmatter.name || path.basename(baseDir),
-      description: frontmatter.description,
+      name: typeof frontmatter.name === "string" && frontmatter.name.trim() ? frontmatter.name.trim() : path.basename(baseDir),
+      description,
       filePath,
       baseDir,
       source,
-      disableModelInvocation: frontmatter.disableModelInvocation === true,
+      disableModelInvocation: hidden === true || hidden === "true" || hidden === "yes" || hidden === 1 || hidden === "1",
     };
   } catch (err) {
     diagnostics.push({ path: filePath, message: err instanceof Error ? err.message : String(err) });

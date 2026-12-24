@@ -8,7 +8,7 @@
  */
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cachedManager, acquireLease, releaseLease, type LSPManager } from "./lsp-manager.js";
+import { cachedManager, acquireSession, releaseLease, type LSPManager } from "./lsp-manager.js";
 import type { LSPConnection } from "./lsp-connection.js";
 import { LSP_TIMEOUT_MS_DEFAULT } from "@rhinos0608/pi-workspace-protocol";
 import {
@@ -94,26 +94,44 @@ function isIdempotentRetry(opts?: WithServerOptions): boolean {
   return !!opts?.method && IDEMPOTENT_OBSERVATIONAL_OPS.has(opts.method);
 }
 
-async function acquireSessionServer(mgr: LSPManager, langId: string, sessionOpts: Record<string, unknown>, opts?: WithServerOptions): Promise<LSPConnection | null> {
-  if (opts?.timeoutMs === undefined) return mgr.getServer(langId, { ...sessionOpts } as any);
-  return withBudget(mgr.getServer(langId, { ...sessionOpts } as any), opts.timeoutMs, opts.signal);
-}
-
-async function runActionWithLease<T>(server: LSPConnection, mgr: LSPManager, action: (server: LSPConnection, mgr: LSPManager) => Promise<T>, opts?: WithServerOptions): Promise<T> {
-  const key = (server as any).sessionKey as string | undefined;
-  if (key) acquireLease(key);
+async function acquireSessionForOperation(root: string, langId: string, sessionOpts: Record<string, unknown>, opts?: WithServerOptions): Promise<{ conn: LSPConnection; key: string } | null> {
+  if (opts?.signal?.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+  const acquisition = acquireSession(root, langId, sessionOpts as any);
   try {
-    if (opts?.timeoutMs === undefined || opts.unbudgetedAction) return action(server, mgr);
-    return withBudget(action(server, mgr), opts.timeoutMs, opts.signal);
-  } finally {
-    if (key) releaseLease(key);
+    return opts?.timeoutMs === undefined ? await acquisition : await withBudget(acquisition, opts.timeoutMs, opts.signal);
+  } catch (error) {
+    // A budget can expire before startup completes. Release exactly this
+    // caller's lease whether acquisition has settled or is still pending.
+    void acquisition.then(lease => {
+      if (lease) releaseLease(lease.key, lease.conn);
+    }, () => {});
+    throw error;
   }
 }
 
-async function runOnce<T>(mgr: LSPManager, langId: string, sessionOpts: Record<string, unknown>, action: (server: LSPConnection, mgr: LSPManager) => Promise<T>, opts?: WithServerOptions): Promise<T | null> {
-  const server = await acquireSessionServer(mgr, langId, sessionOpts, opts);
-  if (!server) return null;
-  return runActionWithLease(server, mgr, action, opts);
+async function runActionWithLease<T>(server: LSPConnection, key: string, mgr: LSPManager, action: (server: LSPConnection, mgr: LSPManager) => Promise<T>, opts?: WithServerOptions): Promise<T> {
+  if (opts?.signal?.aborted) {
+    releaseLease(key, server);
+    throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+  }
+  const actionPromise = Promise.resolve().then(() => {
+    if (opts?.signal?.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+    return action(server, mgr);
+  });
+  const settledAction = actionPromise.finally(() => {
+    releaseLease(key, server);
+  });
+  // withBudget may reject immediately for an already-aborted signal, before observing this promise.
+  void settledAction.catch(() => {});
+  return opts?.timeoutMs === undefined || opts.unbudgetedAction
+    ? settledAction
+    : withBudget(settledAction, opts.timeoutMs, opts.signal);
+}
+
+async function runOnce<T>(root: string, mgr: LSPManager, langId: string, sessionOpts: Record<string, unknown>, action: (server: LSPConnection, mgr: LSPManager) => Promise<T>, opts?: WithServerOptions): Promise<T | null> {
+  const lease = await acquireSessionForOperation(root, langId, sessionOpts, opts);
+  if (!lease) return null;
+  return runActionWithLease(lease.conn, lease.key, mgr, action, opts);
 }
 
 export async function withServer<T>(
@@ -122,14 +140,15 @@ export async function withServer<T>(
   action: (server: LSPConnection, mgr: LSPManager) => Promise<T>,
   opts?: WithServerOptions,
 ): Promise<T | null> {
+  if (opts?.signal?.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
   const mgr = cachedManager(root);
   const sessionOpts = toSessionOpts(opts);
   // Exactly-once retry: dead-connection + idempotent observational context only.
   try {
-    return await runOnce(mgr, langId, sessionOpts, action, opts);
+    return await runOnce(root, mgr, langId, sessionOpts, action, opts);
   } catch (e) {
     if (!isDeadConnectionError(e) || !isIdempotentRetry(opts)) throw e;
-    return runOnce(mgr, langId, sessionOpts, action, opts);
+    return runOnce(root, mgr, langId, sessionOpts, action, opts);
   }
 }
 

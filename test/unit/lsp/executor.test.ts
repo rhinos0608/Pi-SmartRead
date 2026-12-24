@@ -586,10 +586,10 @@ describe("executor", () => {
       }),
     });
     await executeLspOperation({ operation: "diagnostics", path: "a.ts" }, { getManager: () => mgr(mk({ resultId: "r1" })), cwd: ROOT });
-    expect(seen[0]).toEqual({ previousResultId: "r1" });
+    expect(seen[0]).toEqual({ previousResultId: "r1", signal: expect.any(AbortSignal) });
     seen.length = 0;
     await executeLspOperation({ operation: "diagnostics", path: "a.ts" }, { getManager: () => mgr(mk(null)), cwd: ROOT });
-    expect(seen[0]).toBeUndefined();
+    expect(seen[0]).toEqual({ signal: expect.any(AbortSignal) });
   });
   it("publishedDiagnostics: push-state only, unknown freshness", async () => {
     const c = conn({
@@ -1021,9 +1021,9 @@ describe("executor", () => {
     liveSession("ts-ws-id", c);
     const deps = { getManager: () => mgr(c), cwd: ROOT };
     await executeLspOperation({ operation: "workspaceDiagnostics", server: "ts-ws-id", identifier: "diag-1" }, deps);
-    expect(seen[0]).toEqual({ identifier: "diag-1" });
+    expect(seen[0]).toEqual({ identifier: "diag-1", signal: expect.any(AbortSignal) });
     await executeLspOperation({ operation: "workspaceDiagnostics", server: "ts-ws-id" }, deps);
-    expect(seen[1]).toBeUndefined();
+    expect(seen[1]).toEqual({ signal: expect.any(AbortSignal) });
   });
   it("workspaceDiagnostics rejects query (identifier surface only)", async () => {
     await expect(

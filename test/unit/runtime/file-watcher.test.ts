@@ -369,6 +369,71 @@ describe("file-watcher", () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     });
 
+    it("honors nested gitignore rules, negation, anchored patterns and live rule changes", () => {
+      const onDirty = vi.fn();
+      const write = (name: string, value = "test") => {
+        const file = path.join(tmpRoot, name);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, value);
+      };
+      write(".gitignore", "/private/\n*.tmp\ncustom-output/\n");
+      write("pkg/.gitignore", "!keep.tmp\n/local/\n");
+      const stop = startWatching(tmpRoot, onDirty, { mode: "polling" });
+      try {
+        for (const file of ["private/x", "pkg/private/x", "pkg/local/a", "pkg/drop.tmp",
+          "pkg/keep.tmp", "pkg/custom-output/file"]) write(file);
+        vi.advanceTimersByTime(1000);
+        expect(onDirty.mock.calls.flat(2).sort()).toEqual([path.join("pkg", "keep.tmp"), path.join("pkg", "private", "x")]);
+        onDirty.mockClear();
+        write("pkg/.gitignore", "/local/\n");
+        vi.advanceTimersByTime(1000);
+        expect(onDirty).toHaveBeenCalledWith(expect.arrayContaining([path.join("pkg", "keep.tmp")]));
+        onDirty.mockClear();
+        fs.unlinkSync(path.join(tmpRoot, ".gitignore"));
+        vi.advanceTimersByTime(1000);
+        expect(onDirty).toHaveBeenCalledWith(expect.arrayContaining([path.join("pkg", "custom-output", "file")]));
+      } finally {
+        stop();
+      }
+    });
+
+    it("prunes generated trees and binaries across toolchains without gitignore", () => {
+      const onDirty = vi.fn();
+      fs.writeFileSync(path.join(tmpRoot, "pom.xml"), "");
+      fs.writeFileSync(path.join(tmpRoot, "app.csproj"), "");
+      const stop = startWatching(tmpRoot, onDirty, { mode: "polling" });
+      try {
+        for (const folder of ["bin", "obj", "target", ".gradle", "node_modules", "__pycache__",
+          ".venv", ".build", ".dart_tool", ".next", "cmake-build-debug", "dist", "build"]) {
+          fs.mkdirSync(path.join(tmpRoot, folder), { recursive: true });
+          fs.writeFileSync(path.join(tmpRoot, folder, "generated.txt"), "");
+        }
+        for (const file of ["lib.o", "app.class", "main.pyc", "main.go"]) fs.writeFileSync(path.join(tmpRoot, file), "");
+        vi.advanceTimersByTime(1000);
+        expect(onDirty).toHaveBeenCalledWith(["main.go"]);
+      } finally {
+        stop();
+      }
+    });
+
+    it("skips Cargo output at each crate while watching source named target", () => {
+      const onDirty = vi.fn();
+      for (const dir of ["", "desktop", "src"]) {
+        fs.mkdirSync(path.join(tmpRoot, dir, "target"), { recursive: true });
+        if (dir !== "src") fs.writeFileSync(path.join(tmpRoot, dir, "Cargo.toml"), "");
+      }
+      const stop = startWatching(tmpRoot, onDirty, { mode: "polling" });
+      try {
+        for (const dir of ["", "desktop", "src"]) {
+          fs.writeFileSync(path.join(tmpRoot, dir, "target", "test.rs"), "fn test() {}");
+        }
+        vi.advanceTimersByTime(1_000);
+        expect(onDirty).toHaveBeenCalledWith([path.join("src", "target", "test.rs")]);
+      } finally {
+        stop();
+      }
+    });
+
     it("detects external additions, edits, and deletions with the default polling watcher", () => {
       const onDirty = vi.fn();
       const changedPath = path.join(tmpRoot, "external-change.ts");

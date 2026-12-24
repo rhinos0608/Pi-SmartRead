@@ -51,6 +51,7 @@
   },
   "files": [
     "src/**/*.ts",
+    "src/lsp/shared-server.mjs",
     "src/queries/**/*.scm",
     "skills/**",
     "scripts/install-skills.ts",

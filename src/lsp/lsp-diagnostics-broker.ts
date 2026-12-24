@@ -60,7 +60,7 @@ export interface WorkspacePullEntry {
 }
 
 interface BrokerDeps {
-  request: (method: string, params: unknown) => Promise<unknown>;
+  request: (method: string, params: unknown, opts?: { signal?: AbortSignal }) => Promise<unknown>;
   getCapabilityRegistry: () => LspCapabilityRegistry | null;
   getServerCapabilities: () => Record<string, unknown> | null;
   supportsPull: () => boolean;
@@ -191,18 +191,26 @@ export class LspDiagnosticsBroker {
   }
 
   /** Pull path: textDocument/diagnostic. Null transport failure -> unconfirmed, never empty. */
-  async pullDocument(uri: string, opts?: { identifier?: string; previousResultId?: string | null }): Promise<DiagnosticResult> {
+  async pullDocument(uri: string, opts?: { identifier?: string; previousResultId?: string | null; signal?: AbortSignal }): Promise<DiagnosticResult> {
     if (!this.pullSupported()) {
       return { source: "pull", diagnostics: [], receipt: null, resultId: null, version: null, confirmed: false };
     }
     let raw: unknown;
     try {
-      raw = await this.deps.request("textDocument/diagnostic", {
+      const params = {
         textDocument: { uri },
         ...(opts?.identifier ? { identifier: opts.identifier } : {}),
         ...(opts?.previousResultId ? { previousResultId: opts.previousResultId } : {}),
-      });
-    } catch (err) { void err; return { source: "pull", diagnostics: [], receipt: null, resultId: null, version: null, confirmed: false }; }
+      };
+      raw = opts?.signal
+        ? await this.deps.request("textDocument/diagnostic", params, { signal: opts.signal })
+        : await this.deps.request("textDocument/diagnostic", params);
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      const name = (err as { name?: unknown } | null)?.name;
+      if (code === -32801 || name === "AbortError" || opts?.signal?.aborted) throw err;
+      return { source: "pull", diagnostics: [], receipt: null, resultId: null, version: null, confirmed: false };
+    }
     if (raw === null || raw === undefined) return { source: "pull", diagnostics: [], receipt: null, resultId: null, version: null, confirmed: false };
     if (typeof raw === "object" && (raw as Record<string, unknown>).kind === "unchanged") {
       const rid = typeof (raw as Record<string, unknown>).resultId === "string" ? (raw as Record<string, unknown>).resultId as string : null;
@@ -220,7 +228,7 @@ export class LspDiagnosticsBroker {
   }
 
   /** Workspace pull path: workspace/diagnostic. previousResultIds auto-built from cache. */
-  async pullWorkspace(opts?: { identifier?: string; previousResultIds?: Array<{ uri: string; value: string }> }): Promise<WorkspaceDiagnosticResult> {
+  async pullWorkspace(opts?: { identifier?: string; previousResultIds?: Array<{ uri: string; value: string }>; signal?: AbortSignal }): Promise<WorkspaceDiagnosticResult> {
     if (!this.workspacePullSupported()) {
       return { source: "workspace-pull", diagnostics: [], receipt: null, resultId: null, version: null, confirmed: false, reports: [], resultIds: [] };
     }
@@ -231,11 +239,19 @@ export class LspDiagnosticsBroker {
     const prevIds = opts?.previousResultIds ?? (autoPrev.length > 0 ? autoPrev : undefined);
     let raw: unknown;
     try {
-      raw = await this.deps.request("workspace/diagnostic", {
+      const params = {
         ...(opts?.identifier ? { identifier: opts.identifier } : {}),
         ...(prevIds ? { previousResultIds: prevIds } : {}),
-      });
-    } catch (err) { void err; return { source: "workspace-pull", diagnostics: [], receipt: null, resultId: null, version: null, confirmed: false, reports: [], resultIds: [] }; }
+      };
+      raw = opts?.signal
+        ? await this.deps.request("workspace/diagnostic", params, { signal: opts.signal })
+        : await this.deps.request("workspace/diagnostic", params);
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      const name = (err as { name?: unknown } | null)?.name;
+      if (code === -32801 || name === "AbortError" || opts?.signal?.aborted) throw err;
+      return { source: "workspace-pull", diagnostics: [], receipt: null, resultId: null, version: null, confirmed: false, reports: [], resultIds: [] };
+    }
     if (raw === null || raw === undefined) return { source: "workspace-pull", diagnostics: [], receipt: null, resultId: null, version: null, confirmed: false, reports: [], resultIds: [] };
     const items = (raw as Record<string, unknown>)?.items;
     if (!Array.isArray(items)) return { source: "workspace-pull", diagnostics: [], receipt: null, resultId: null, version: null, confirmed: false, reports: [], resultIds: [] };
