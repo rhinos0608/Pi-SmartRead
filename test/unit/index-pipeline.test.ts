@@ -422,6 +422,23 @@ describe("index extension result pipeline", () => {
     }
   });
 
+  it("keeps reads after SmartEdit coverage rejection with an empty inspection ID", async () => {
+    const { handlers } = harness;
+    const input = { path: "dflash2.inc" };
+    const read = { role: "toolResult", toolName: "read", toolCallId: "read-inc", input,
+      content: [{ type: "text", text: "original" }] };
+    await handlers.tool_result!(read);
+    const edit = { toolName: "edit", toolCallId: "reject-inc", input, isError: false,
+      details: { tool: "edit", status: { kind: "rejected", reason: "coverage" },
+        evidenceRef: { inspectionId: "", resourceIds: ["b".repeat(64)] }, changedResources: [] },
+      content: [{ type: "text", text: "rejected: coverage" }] };
+    await handlers.tool_result!(edit);
+    expect(handlers.context!({ messages: [read] })).toBeUndefined();
+    await handlers.tool_result!({ ...edit, toolCallId: "apply-inc", details: {},
+      content: [{ type: "text", text: "edited" }] });
+    expect(handlers.context!({ messages: [read] }).messages[0].content[0].text).toContain("Stale read context");
+  });
+
   it("does not mark read context stale for rejected transfer lifecycle details", async () => {
     const { handlers } = harness;
 

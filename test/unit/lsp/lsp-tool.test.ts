@@ -87,7 +87,7 @@ describe("lsp-tool", () => {
   it("returns a Pi-renderable AgentToolResult instead of a raw envelope", async () => {
     const result = await run({ operation: "capabilities" });
     expect(result.content).toEqual([
-      { type: "text", text: expect.stringContaining("\"operation\": \"capabilities\"") },
+      { type: "text", text: expect.stringContaining("\"operation\":\"capabilities\"") },
     ]);
     expect(result.details.envelope.operation).toBe("capabilities");
   });
@@ -203,4 +203,27 @@ describe("lsp-tool", () => {
     expect(LSP_DESCRIPTION).toMatch(/explicit server/i);
     expect(LSP_DESCRIPTION).toMatch(/empty.*not proof of absence/i);
   });
+});
+
+it("pages large navigation results by default and respects explicit limits", async () => {
+  const sizes: unknown[] = [];
+  const tool = createLspTool({ executeOperation: async (request) => {
+    sizes.push((request as { limit?: number }).limit);
+    return { status: "empty", result: [] } as never;
+  } });
+  for (const args of [{}, { limit: 4 }]) {
+    const result = await (tool.execute as Function)("page", { operation: "documentSymbols", path: "a.ts", ...args }, undefined, undefined, { cwd: "/tmp" });
+    expect(JSON.parse(result.content[0].text)).toEqual(result.details.envelope);
+    expect(result.content[0].text).not.toContain("\n");
+  }
+  expect(sizes).toEqual([20, 4]);
+});
+
+it("collapses symbol output in Pi and keeps the expanded envelope", () => {
+  const render = createLspTool().renderResult as Function;
+  const envelope = { operation: "documentSymbols", status: "ok", result: [{ name: "fixture" }], meta: { truncated: true } };
+  const result = { details: { envelope }, content: [{ type: "text", text: "proposal diff" }] };
+  expect(render(result, { expanded: false }).render(120).join("")).toContain("1+ · fixture");
+  expect(render(result, { expanded: true }).render(120).join("")).toContain("truncated");
+  expect(render({ ...result, details: { envelope, proposal: {} } }, { expanded: false }).render(120).join("")).toContain("proposal diff");
 });

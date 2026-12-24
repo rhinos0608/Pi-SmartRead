@@ -1226,3 +1226,16 @@ describe("executor", () => {
     expect(rows[1]!["selectionProvenance"]).toBe("collapsed");
   });
 });
+
+it("uses received diagnostics even without a pull provider", async () => {
+  const c = conn({
+    isSupported: () => false,
+    getDiagnosticsBroker: () => ({
+      readPush: () => ({ source: "push", diagnostics: [{ message: "broken" }], confirmed: true, version: 1 }),
+    }),
+  });
+  const env = await executeLspOperation({ operation: "diagnostics", path: "a.cpp" }, { getManager: () => mgr(c), cwd: ROOT });
+  expect(env.status).toBe("ok");
+  expect(env.meta.source).toBe("push");
+  expect(env.result).toEqual([{ message: "broken" }]);
+});

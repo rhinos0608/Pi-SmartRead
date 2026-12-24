@@ -120,7 +120,12 @@ export function changedPathsFromDetails(details: unknown): string[] {
 
 function mutationApplied(details: unknown): boolean | undefined {
   const mutation = mutationDetailsFromDetails(details);
-  return mutation ? mutation.status.kind === "applied" : undefined;
+  if (mutation) return mutation.status.kind === "applied";
+  // SmartEdit can reject before an inspection ID exists. Pi reports these
+  // as normal tool returns. Honor negative status without trusting any paths.
+  const kind = (details as { status?: { kind?: unknown } } | null)?.status?.kind;
+  if (kind === "rejected" || kind === "failed") return false;
+  return undefined;
 }
 
 const EDIT_MUTATION_TOOLS: ReadonlySet<string> = new Set(["write", "edit", "transfer", "LSP"]);
@@ -337,7 +342,7 @@ function anchorPathsForEdit(s: PipelineState): string[] {
 }
 
 function recordAnchorDeltaStep(state: ActivationState, s: PipelineState): void {
-  if (s.toolName !== "edit" || s.outputEvent.isError || !s.details.anchorDelta) return;
+  if (s.toolName !== "edit" || s.outputEvent.isError || !s.details.anchorDelta || mutationApplied(s.details) === false) return;
   const ad = s.details.anchorDelta as {
     summary: string;
     shifted: number;

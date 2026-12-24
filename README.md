@@ -340,6 +340,21 @@ encoding. The response reports that encoding in `server.positionEncoding`.
 { "operation": "goToDefinition", "path": "src/auth.ts", "position": { "line": 41, "character": 9 } }
 ```
 
+For a known file, start with `{"operation":"documentSymbols","path":"src/auth.ts"}`.
+Use a returned `selectionRange.start` as the position for hover or references.
+Pi shows a short summary. Expand the result to see the full response.
+Symbol lists and references default to 20 entries per page. Pass `limit` to
+change that, or repeat the same request with `cursor` set to `meta.nextCursor`.
+Pathless workspace searches require a live session at the returned project root.
+File diagnostics can use a confirmed publication from a push-only server.
+A `not_ready` response means diagnostics are still unconfirmed.
+
+Metal shaders use `metal-analyzer` and CMake files use `neocmakelsp stdio`.
+Install these executables on PATH. Only `CMakeLists.txt` and `.cmake` select
+CMake. C++ include fragments under `cpp/`, `cxx/` and `engine/metal/` use
+clangd with a C++ fallback. Background indexing is disabled for the default
+clangd profile, so cross-file reference lists may be incomplete.
+
 | Family     | Operations                                                         |
 | ---------- | ------------------------------------------------------------------ |
 | Navigation | `goToDefinition`, `goToDeclaration`, `goToTypeDefinition`, `goToImplementation`, `findReferences`, `hover`, `documentHighlights`, `documentSymbols`, `workspaceSymbols` |
@@ -545,7 +560,7 @@ server for a file, it tries these sources in order:
 5. Otherwise, a degraded result. No process is started.
 
 The catalog covers TypeScript and JavaScript, Python, Rust, Go, C and C++,
-C#, Java, PHP, Bash, JSON, YAML, HTML, CSS, Lua and Ruby. The full list is
+C#, Java, PHP, Bash, JSON, YAML, HTML, CSS, Lua, Ruby, Metal and CMake. The full list is
 in [`language-server-catalog.ts`][catalog]. SmartRead can install these
 servers itself, at fixed versions:
 

@@ -8,6 +8,7 @@
  * the envelope verbatim under details.envelope — provenance intact, with no
  * fallback substitution anywhere.
  */
+import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "@sinclair/typebox";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -180,7 +181,7 @@ const LspAffordanceSchema = Type.Object(
 
 type LspInput = Static<typeof LspSchema>;
 
-export const LSP_DESCRIPTION = `Compiler/LSP semantic navigation (definitions, references, hover, symbols, hierarchy), diagnostics, completion/signature/inlays, semantic tokens and refactor proposals; read-only except applyProposal. Use inspect for aggregate structural analysis, grep for discovery, read for known source. Explicit operation enum; workspaceSymbols takes query without path. Pathless workspaceSymbols/sessionStatus reuse only live sessions at that root: pass the exact returned server.projectRoot and explicit server after readiness instead of guessing; an empty result is legitimate during startup and not proof of absence. Positions are 0-based in negotiated encoding; hierarchy/resolve require exact returned item. Use exact server descriptor, no fallback. Rename/format/resolveCodeAction stage proposals (proposalId with SmartEdit); only applyProposal mutates via evidence-checked SmartEdit. Foreign/missing fields error; unavailable is valid. TS semantic-only cold starts may be slow/time out. meta.readiness is observed progress, freshness is document sync; neither guarantees index completeness.`;
+export const LSP_DESCRIPTION = `Start with documentSymbols + path, then use selectionRange.start (0-based, negotiated encoding) for hover, goToDefinition or findReferences. Lists default to 20 results for symbols and references. Continue with meta.nextCursor as cursor. Use inspect for structural context, grep for discovery. Pathless workspaceSymbols/sessionStatus need a live session at the returned server.projectRoot and explicit server ID. Use the exact server if specified. Pass exact hierarchy items. An empty lookup is not proof of absence. TS semantic-only startup can delay readiness. Read-only except applyProposal with a reviewed proposalId.`;
 
 export const LSP_AFFORDANCE_DESCRIPTION = `${LSP_DESCRIPTION} Opt-in affordances add exact declaration-name anchors on supported navigation operations and the investigate recipe (definition, type, references, implementations, callers). Pathless symbol targets are discovery-only and never dispatched.`;
 
@@ -253,7 +254,7 @@ function resolveExecutorDeps(opts: LspToolOptions, cwd: string, signal: AbortSig
 
 function unstagedResult(envelope: unknown) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(envelope, null, 2) }],
+    content: [{ type: "text" as const, text: JSON.stringify(envelope) }],
     details: { envelope },
   };
 }
@@ -262,7 +263,7 @@ function stagedResult(envelope: unknown, staged: { proposalId: string; files: st
   const plural = staged.files.length === 1 ? "" : "s";
   const diffSuffix = staged.diff ? `\n${staged.diff}` : "";
   const text =
-    `${JSON.stringify(envelope, null, 2)}\n\nStaged proposal ${staged.proposalId} ` +
+    `${JSON.stringify(envelope)}\n\nStaged proposal ${staged.proposalId} ` +
     `(${staged.files.length} file${plural}: ${staged.files.join(", ")}). ` +
     `Run { operation: "applyProposal", proposalId: "${staged.proposalId}" } to apply it through SmartEdit.` +
     diffSuffix;
@@ -293,7 +294,7 @@ async function applyProposalResult(args: ApplyProposalArgs) {
   if (outcome.kind === "unavailable") {
     const envelope = unavailableApplyEnvelope(cwd);
     return {
-      content: [{ type: "text" as const, text: JSON.stringify(envelope, null, 2) }],
+      content: [{ type: "text" as const, text: JSON.stringify(envelope) }],
       details: { envelope },
     };
   }
@@ -585,10 +586,33 @@ async function executeAnchoredOperation(params: Record<string, unknown>, opts: L
   ]);
 }
 
+/** Pi display only. Keep machine-readable output and proposal diffs intact. */
+const renderLspResult: NonNullable<ToolDefinition["renderResult"]> = (result, options) => {
+  const details = result.details;
+  const envelope = isRecord(details) && !details.proposal ? details.envelope : undefined;
+  const raw = () => result.content.map(block => block.type === "text" ? block.text : "").join("\n");
+  if (!isRecord(envelope) || !["documentSymbols", "workspaceSymbols", "findReferences", "hover",
+    "goToDefinition", "goToDeclaration", "goToImplementation", "goToTypeDefinition",
+    "diagnostics", "publishedDiagnostics", "sessionStatus", "capabilities"].includes(String(envelope.operation))) {
+    return new Text(raw(), 0, 0);
+  }
+  if (options.expanded) return new Text(JSON.stringify(envelope, null, 2), 0, 0);
+  const server = isRecord(envelope.server) ? envelope.server.descriptorId : undefined;
+  const fields = [envelope.operation, server === "unknown" ? undefined : server, envelope.status];
+  if (Array.isArray(envelope.result)) {
+    const more = isRecord(envelope.meta) && envelope.meta.truncated;
+    const names = envelope.result.slice(0, 3).map(item => isRecord(item) ? item.name ?? item.message : null).filter(Boolean);
+    fields.push(String(envelope.result.length) + (more ? "+" : ""), names.join(", "));
+  }
+  if (isRecord(envelope.error)) fields.push(envelope.error.message);
+  return new Text(fields.filter(Boolean).join(" · ").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, 150), 0, 0);
+};
+
 export function createLspTool(opts: LspToolOptions = {}): ToolDefinition {
   return {
     name: "LSP",
     label: "LSP",
+    renderResult: renderLspResult,
     description: getLspToolDescription(opts.affordances),
     parameters: getLspToolSchema(opts.affordances),
     async execute(
@@ -605,7 +629,10 @@ export function createLspTool(opts: LspToolOptions = {}): ToolDefinition {
         return executeAnchoredOperation(params, opts, _signal, ctx);
       }
       const validation = validateStrictRequest(params as unknown);
-      if (!validation.ok) throw new Error(validation.error);
+      if (!validation.ok) {
+        if (String(params?.operation) === "listOperations") throw new Error("Use the operation enum: " + STRICT_LSP_OPERATIONS.join(", "));
+        throw new Error(validation.error);
+      }
       if (validation.value.operation === "applyProposal") {
         const cwd = resolveExecuteCwd(opts, ctx);
         return applyProposalResult({ toolCallId: _toolCallId, proposalId: validation.value.proposalId as string, cwd, opts, ctx });
@@ -670,7 +697,10 @@ export function createLspTool(opts: LspToolOptions = {}): ToolDefinition {
       }
       const cwd = resolveExecuteCwd(opts, ctx);
       const runOperation = opts.executeOperation ?? executeLspOperation;
-      const envelope = await runOperation(validation.value, resolveExecutorDeps(opts, cwd, _signal));
+      const request = validation.value;
+      const page = request.limit === undefined && ["documentSymbols", "workspaceSymbols", "findReferences"].includes(request.operation)
+        ? { ...request, limit: 20 } : request;
+      const envelope = await runOperation(page, resolveExecutorDeps(opts, cwd, _signal));
       return unstagedResult(envelope);
     },
   } as unknown as ToolDefinition;
