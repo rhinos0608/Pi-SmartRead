@@ -5,6 +5,7 @@
  * semantic actions, plus the fail-closed WorkspaceEdit parser. No behavior change.
  */
 import { connectBroker, type SharedTransport } from "./shared-transport.js";
+import { normalizeWindowsNodeShim } from "./windows-node-shim.js";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -415,6 +416,8 @@ export class LSPConnection {
     this.rootPath = resolve(rootUri);
     this.sessionWorkspaceFolders = opts?.workspaceFolders ?? [rootUri];
     const env = opts?.env ? { ...process.env, ...opts.env } : process.env;
+    // Normalize before either private or broker-owned spawn.
+    ({ command, args } = normalizeWindowsNodeShim(command, args, this.rootPath, env));
     if (opts?.sharingKey && process.env.PI_LSP_SHARED !== "0") {
       const broker = fileURLToPath(new URL("./shared-server.mjs", import.meta.url));
       const identity = [opts.sharingKey, this.rootPath, command, args, process.env.PATH, process.execPath, readFileSync(broker, "utf8")];
