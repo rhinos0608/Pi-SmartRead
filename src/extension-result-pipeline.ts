@@ -23,7 +23,7 @@ import {
   type ContextHygieneMetadata,
   type ContextHygieneResource,
 } from "./runtime/context-hygiene.js";
-import { applyContextHygieneStaleContext } from "./runtime/context-application.js";
+import { appendContextHygieneInvalidationNotices, applyContextHygieneStaleContext } from "./runtime/context-application.js";
 import {
   consumeDoomLoopWarning,
   formatDoomLoopMessage,
@@ -363,7 +363,7 @@ function recordAnchorDeltaStep(state: ActivationState, s: PipelineState): void {
       churnExceeded: totalChanges > 20,
     };
     try {
-      recordAnchorDelta(state.hygieneTracker, event_);
+      recordAnchorDelta(state.hygieneTracker, event_, s.toolCallId);
     } catch {
       // Anchor delta recording is advisory
     }
@@ -793,6 +793,12 @@ export async function handleToolResult(state: ActivationState, event: any, cwd =
 
   // Hint footer runs last: guard already trimmed above, so footer never truncated.
   appendBashMisuseHint(state, s);
+  // Keep the warning on the new mutation result, not the historical read.
+  // The context hook will mask any stale result without an exact durable notice.
+  if (EDIT_MUTATION_TOOLS.has(s.toolName) || s.toolName === "graph_mutate") {
+    const withInvalidations = appendContextHygieneInvalidationNotices(s.outputEvent, state.hygieneTracker.generateReport());
+    if (withInvalidations !== s.outputEvent) return withInvalidations;
+  }
   return s.outputChanged ? s.outputEvent : undefined;
 }
 

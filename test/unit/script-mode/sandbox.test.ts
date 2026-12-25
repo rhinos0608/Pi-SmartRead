@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { QuickJSRuntime } from "quickjs-emscripten";
 import type { ScriptHostApi, HostFn } from "../../../src/script-mode/host-bindings.js";
 import { runInSandbox } from "../../../src/script-mode/sandbox.js";
 
@@ -133,6 +134,25 @@ describe("sandbox (spike ports)", () => {
         expect(outcome.status).toBe("degraded");
         expect(outcome.errorKind).toBe("interrupted");
         expect(elapsed).toBeLessThan(5000);
+    });
+
+    it("releases object results and unfinished host promises when disposing the runtime", async () => {
+        const disposed = vi.spyOn(QuickJSRuntime.prototype, "dispose");
+        const { signal } = freshSignal();
+        const host = stubHost({
+            read: okValue({ contentText: "fixture", nested: { rows: [{ n: 1 }] } }),
+            grep: () => new Promise(() => {}) as Promise<never>,
+        });
+        try {
+            const ok = await runInSandbox({ script: 'const r = await read("x"); return r.nested.rows[0].n;', host, signal, timeoutMs: 5000 });
+            expect(ok.returnValue).toBe(1);
+            const pending = await runInSandbox({ script: 'grep("unused"); return 7;', host, signal, timeoutMs: 5000 });
+            expect(pending.returnValue).toBe(7);
+            expect(disposed.mock.results).toHaveLength(2);
+            expect(disposed.mock.results.map(r => r.type)).toEqual(["return", "return"]);
+        } finally {
+            disposed.mockRestore();
+        }
     });
 
     it("context disposal loop stays clean", async () => {
