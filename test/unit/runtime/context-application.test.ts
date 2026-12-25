@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  appendContextHygieneInvalidationNotices,
   applyContextHygieneStaleContext,
 } from "../../../src/runtime/context-application.js";
 import {
@@ -755,5 +756,60 @@ describe("applyContextHygieneStaleContext", () => {
       // Should have been masked
       expect(result[0]!.content[0]!.text).toContain("Stale");
     });
+  });
+});
+describe("durable invalidation notices", () => {
+  const read = { role: "toolResult", toolCallId: "read-1", toolName: "read",
+    content: [{type: "text", text: "original cached content"}], details: { evidence: "unchanged" } };
+  const mutation = {role: "toolResult", toolCallId: "edit-1", toolName: "edit",
+    content: [{type: "text", text: "changed file"}], details: {status: "unchanged"}};
+  const report: ContextHygieneReport = {
+    eventCount: 2, resourceCount: 1, readReuse: [], mutationAfterRead: [],
+    staleCandidates: [{resourceKey: "file:/project/a.ts", staleEventIds: [1],
+      mutationEventId: 2, reason: "mutation-after-read", staleResults: [buildStaleContextRecord({
+        originalTool: "read", originalResultId: "read-1", staleResourceKeys: ["file:/project/a.ts"],
+        invalidatingMutationEventId: 2, invalidatingMutationResultId: "edit-1",
+      })]}],
+    retirementCandidates: [],
+  };
+  it("preserves the serialized old prefix only with a later durable warning", () => {
+    const old = [read];
+    const before = JSON.stringify(old);
+    expect(applyContextHygieneStaleContext(old, {...report, staleCandidates: []})).toBe(old);
+    const warned = appendContextHygieneInvalidationNotices(mutation, report);
+    expect(warned.content[0]).toBe(mutation.content[0]);
+    expect(warned.content[1]?.text).toContain('Earlier'.toLowerCase());
+    expect(warned.content[1]?.text).toContain('"read-1"');
+    expect(warned.content[1]?.text).toContain("file:/project/a.ts");
+    expect(warned.content[1]?.text).toContain("STALE, not current evidence");
+    expect(warned.details.status).toBe("unchanged");
+    const context = [read, warned];
+    expect(applyContextHygieneStaleContext(context, report)).toBe(context);
+    expect(JSON.stringify(context.slice(0, 1))).toBe(before);
+    expect(appendContextHygieneInvalidationNotices(warned, report)).toBe(warned);
+  });
+  it("hard-masks when warning or metadata is lost, invalidator is earlier, or a different branch has no warning", () => {
+    const warned = appendContextHygieneInvalidationNotices(mutation, report);
+    const lostContent = {...warned, content: warned.content.slice(0, 1)};
+    const lostMetadata = {...warned, details: mutation.details};
+    for (const [messages, index] of [
+      [[read, lostContent], 0],
+      [[read, lostMetadata], 0],
+      [[warned, read], 1],
+      [[read], 0],
+    ] as const) {
+      const result = applyContextHygieneStaleContext(messages, report);
+      expect(result[index]?.content[0]?.text).toContain("Stale read context");
+    }
+  });
+  it("hard-masks when a subsequent invalidation has no new warning", () => {
+    const warned = appendContextHygieneInvalidationNotices(mutation, report);
+    const later = {...report, staleCandidates: [...report.staleCandidates, {
+      ...report.staleCandidates[0]!, mutationEventId: 3, staleResults: [buildStaleContextRecord({
+        originalTool: "read", originalResultId: "read-1", staleResourceKeys: ["file:/project/a.ts"],
+        invalidatingMutationEventId: 3, invalidatingMutationResultId: "edit-2",
+      })]}]};
+    expect(applyContextHygieneStaleContext([read, warned], later)[0]?.content[0]?.text)
+      .toContain("Stale read context");
   });
 });

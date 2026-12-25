@@ -68,7 +68,8 @@
     "prepublishOnly": "npm run typecheck && npm test"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.5.2"
+    "@earendil-works/pi-coding-agent": "^1.5.2",
+    "@earendil-works/pi-tui": "^1.5.2"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",

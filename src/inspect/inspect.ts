@@ -1,3 +1,4 @@
+import { loadScriptMode } from "../script-mode/load-script-mode.js";
 /**
  * v4 dispatch: path-based mode detection. Directory → repo map. File → structural facts + signals.
  *
@@ -87,7 +88,7 @@ function emptyQueryEnvelope(cwd: string, sessionFilePath: string): WorkspaceEvid
 // never publishes into the resolver — publish stays exclusively in the
 // tool wrapper (one publish per outer tool call).
 async function executeScriptInspect(input: InspectV4Input): Promise<InspectV4Result> {
-    const { executeScriptMode } = await import("../script-mode/index.js");
+    const { executeScriptMode } = await loadScriptMode();
     const scriptResult = await executeScriptMode({
         script: input.script as string,
         cwd: input.cwd,
@@ -117,6 +118,7 @@ async function executeScriptInspect(input: InspectV4Input): Promise<InspectV4Res
                 // Engine's log is already bounded (truncated arg summaries,
                 // host-call-count budget) — reused as-is for audit visibility.
                 callLog: [...scriptResult.callLog],
+                omittedRejectedCalls: scriptResult.omittedRejectedCalls,
                 anchorPath: input.path,
             },
         },

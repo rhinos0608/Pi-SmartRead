@@ -161,7 +161,10 @@ describe("R5 multi-role routing", () => {
       try { (await import("node:fs")).chmodSync(join(binDir, bin), 0o755); } catch {}
     }
     const origPath = process.env.PATH ?? "";
-    process.env.PATH = `${binDir}${(await import("node:path")).delimiter}${origPath}`;
+    // Keep the real user’s managed Pyright and system servers out of this fixture.
+    vi.stubEnv("HOME", tmp("lsp-roles-home-"));
+    vi.stubEnv("USERPROFILE", process.env.HOME);
+    process.env.PATH = binDir;
     const { resolvedServerCache, resolvedServerListCache } = await import("../../../src/lsp/lsp-types.js");
     for (const k of [...resolvedServerCache.keys()]) if (k.startsWith(`${root}:`)) resolvedServerCache.delete(k);
     for (const k of [...resolvedServerListCache.keys()]) if (k.startsWith(`${root}:`)) resolvedServerListCache.delete(k);
@@ -184,6 +187,7 @@ describe("R5 multi-role routing", () => {
       const conn = await mgr.getServer("python", { role: "linter" } as any);
       expect((conn as any).marker).toBe("e2e-linter-py");
     } finally {
+      vi.unstubAllEnvs();
       process.env.PATH = origPath;
       for (const k of [...resolvedServerCache.keys()]) if (k.startsWith(`${root}:`)) resolvedServerCache.delete(k);
       for (const k of [...resolvedServerListCache.keys()]) if (k.startsWith(`${root}:`)) resolvedServerListCache.delete(k);

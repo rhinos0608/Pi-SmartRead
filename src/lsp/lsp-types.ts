@@ -8,7 +8,7 @@
 import type { LspWorkspaceEdit } from "@rhinos0608/pi-workspace-protocol";
 import { existsSync, readdirSync } from "node:fs";
 import { join, basename } from "node:path";
-import { resolveAllLanguageServers } from "../language-intelligence/language-intelligence-runtime.js";
+import { detectLanguageId, resolveAllLanguageServers } from "../language-intelligence/language-intelligence-runtime.js";
 
 // ── Language intelligence wiring ───────────────────────────────────────
 // Cache of resolved executable/args per `${root}:${languageId}` so that
@@ -32,7 +32,7 @@ const EXT_FOR_LANGUAGE: Record<string, string> = {
   go: ".go",
   java: ".java",
   c: ".c",
-  cpp: ".cpp",
+  cpp: ".cpp", metal: ".metal", cmake: ".cmake",
   csharp: ".cs",
   php: ".php",
   bash: ".sh",
@@ -279,6 +279,7 @@ export function detectProjectLanguages(root: string): ProjectLSPInfo {
   if (hasBuildGradle || hasPomXml) {
     detected.push("java");
   }
+  if (hasCMakeLists) detected.push("cmake");
   if (hasCMakeLists || hasMakefile || hasCompileCommands) {
     detected.push("c", "cpp");
   }
@@ -297,6 +298,7 @@ export function detectProjectLanguages(root: string): ProjectLSPInfo {
   {
     const exts = sampleSourceExtensions(root);
     const langMap: Record<string, string[]> = {
+      metal: ["metal"], cmake: ["cmake"], cjs: ["javascript"], mjs: ["javascript"],
       ts: ["typescript"], tsx: ["typescriptreact", "typescript"],
       js: ["javascript"], jsx: ["javascriptreact", "javascript"],
       py: ["python"], rs: ["rust"], go: ["go"], java: ["java"],
@@ -396,14 +398,16 @@ export class AmbiguousServerError extends Error {
 export const ALL_SERVER_CONFIGS: ServerConfig[] = [
   { command: "typescript-language-server", args: ["--stdio"], languageIds: ["typescript", "typescriptreact", "javascript", "javascriptreact"] },
   { command: "typescriptlangserver", args: ["--stdio"], languageIds: ["typescript", "typescriptreact", "javascript", "javascriptreact"] },
-  { command: "pyright", args: ["--stdio"], languageIds: ["python"] },
+  { command: "pyright-langserver", args: ["--stdio"], languageIds: ["python"] },
   { command: "pylsp", args: ["--stdio"], languageIds: ["python"] },
   { command: "pyls", args: ["--stdio"], languageIds: ["python"] },
   { command: "jedi-language-server", args: ["--stdio"], languageIds: ["python"] },
-  { command: "rust-analyzer", args: ["--stdio"], languageIds: ["rust"] },
+  { command: "rust-analyzer", args: [], languageIds: ["rust"] },
   { command: "gopls", args: [], languageIds: ["go"] },
   { command: "jdtls", args: [], languageIds: ["java"] },
-  { command: "clangd", args: [], languageIds: ["c", "cpp"] },
+  { command: "metal-analyzer", args: [], languageIds: ["metal"] },
+  { command: "neocmakelsp", args: ["stdio"], languageIds: ["cmake"] },
+  { command: "clangd", args: ["--background-index=false"], languageIds: ["c", "cpp"] },
   { command: "omnisharp", args: ["--languageserver"], languageIds: ["csharp"] },
   { command: "csharp-ls", args: [], languageIds: ["csharp"] },
   { command: "bash-language-server", args: ["start"], languageIds: ["bash", "shellscript"] },
@@ -491,6 +495,7 @@ const EXTENSION_SUFFIX_TABLE: ReadonlyArray<readonly [string, string]> = [
 
 export function detectLanguageFromExtension(filePath: string): string | null {
   const lower = filePath.toLowerCase();
+  if (basename(filePath) === "CMakeLists.txt" || /\.(inc|metal|cmake)$/.test(lower)) return detectLanguageId(filePath);
   for (const [suffix, lang] of EXTENSION_SUFFIX_TABLE) {
     if (lower.endsWith(suffix)) return lang;
   }

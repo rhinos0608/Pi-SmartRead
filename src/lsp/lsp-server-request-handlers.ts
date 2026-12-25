@@ -25,13 +25,27 @@ export type ServerRequestHandler = (params: unknown, ctx: ServerRequestContext) 
 /**
  * workspace/configuration: ordered reply with one entry per requested item.
  * Returns session fingerprint settings per item when the connection provides
- * them, else null per item (no per-section configuration is exposed).
+ * them, resolving nested sections when present.
  */
 function handleConfiguration(params: unknown, ctx: ServerRequestContext): unknown {
   const items = (params as { items?: unknown } | undefined)?.items;
   if (!Array.isArray(items)) return [];
   const settings = ctx.getConfigurationSettings();
-  return items.map(() => settings ?? null);
+  return items.map((item) => {
+    const section = (item as { section?: unknown } | null)?.section;
+    if (typeof section === "string" && section && settings && typeof settings === "object") {
+      const keys = section.split(".");
+      if (Object.hasOwn(settings, keys[0]!)) {
+        let value: unknown = settings;
+        for (const key of keys) {
+          if (!value || typeof value !== "object" || !Object.hasOwn(value, key)) return null;
+          value = (value as Record<string, unknown>)[key];
+        }
+        return value ?? null;
+      }
+    }
+    return settings ?? null;
+  });
 }
 
 /**

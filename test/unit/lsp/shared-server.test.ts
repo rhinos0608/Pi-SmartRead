@@ -176,3 +176,19 @@ it("releases the broker and forcibly retires a backend that ignores shutdown", a
     await retireFixtures(root, seen);
   }
 }, 15000);
+
+it("stops polling promptly when the broker interpreter exits unsuccessfully", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-lsp-failed-broker-")));
+  const script = join(root, "failed.mjs");
+  writeFileSync(script, "process.exit(9);");
+  const { connectBroker } = await import("../../../src/lsp/shared-transport.js");
+  const { randomUUID } = await import("node:crypto");
+  try {
+    const start = performance.now();
+    await expect(connectBroker(script, randomUUID(), process.execPath, [], root, process.env,
+      () => false, process.execPath)).rejects.toThrow("Shared LSP broker exited before listening");
+    expect(performance.now() - start).toBeLessThan(3500);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  }
+}, 6000);

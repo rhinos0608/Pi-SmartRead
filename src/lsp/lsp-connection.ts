@@ -6,6 +6,7 @@
  */
 import { connectBroker, type SharedTransport } from "./shared-transport.js";
 import { normalizeWindowsNodeShim } from "./windows-node-shim.js";
+import { resolveLspNodeRuntime } from "./node-runtime.js";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -416,14 +417,17 @@ export class LSPConnection {
     this.rootPath = resolve(rootUri);
     this.sessionWorkspaceFolders = opts?.workspaceFolders ?? [rootUri];
     const env = opts?.env ? { ...process.env, ...opts.env } : process.env;
-    // Normalize before either private or broker-owned spawn.
-    ({ command, args } = normalizeWindowsNodeShim(command, args, this.rootPath, env));
-    if (opts?.sharingKey && process.env.PI_LSP_SHARED !== "0") {
+    // A bundled Pi-Bolt binary is not an interpreter. Resolve the actual
+    // Node runtime for both npm shims and broker launches; retain the
+    // private native-server path if no Node interpreter is available.
+    const nodeRuntime = resolveLspNodeRuntime(env);
+    ({ command, args } = normalizeWindowsNodeShim(command, args, this.rootPath, env, process.platform, nodeRuntime ?? null));
+    if (opts?.sharingKey && process.env.PI_LSP_SHARED !== "0" && nodeRuntime) {
       const broker = fileURLToPath(new URL("./shared-server.mjs", import.meta.url));
-      const identity = [opts.sharingKey, this.rootPath, command, args, process.env.PATH, process.execPath, readFileSync(broker, "utf8")];
+      const identity = [opts.sharingKey, this.rootPath, command, args, process.env.PATH, nodeRuntime, readFileSync(broker, "utf8")];
       const digest = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
       try {
-        this.proc = await connectBroker(broker, digest, command, args, this.rootPath, env, () => this.shutdownStarted);
+        this.proc = await connectBroker(broker, digest, command, args, this.rootPath, env, () => this.shutdownStarted, nodeRuntime);
       } catch (error) {
         this.lifecycle = "failed";
         this.initReject?.(error);
