@@ -150,6 +150,9 @@ function lspApplyResources(
   // changedResources.canonicalPath is authoritative for edit/transfer results when present.
   // LSP applyProposal results carry changedFiles in details.apply.
   if (changedPaths.length > 0) return changedPaths.map((p) => buildFileResource(canonicalResourcePath(p, workspaceRoot)));
+  // An LSP input path identifies the query target, not a write. Only
+  // applied proposals supply authoritative changed paths above.
+  if (toolName === "LSP") return [];
   return resourcesForTool(toolName, input, workspaceRoot);
 }
 

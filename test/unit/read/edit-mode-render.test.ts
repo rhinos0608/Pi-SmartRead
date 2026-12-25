@@ -151,3 +151,23 @@ describe("edit-mode render: activation resolves the mode once", () => {
     expect(createActivationState().editMode).toBe("text");
   });
 });
+
+it("keeps navigation outside source anchors and batch display text", () => {
+  const note = "\n\n[34 more lines in file. Use offset=81 to continue.]";
+  for (const mode of ["hashline", "text"] as const) {
+    const result = { content: [{ type: "text", text: "a\nb" + note }], details: {} };
+    applyTextEnrichment(result, 79, [], mode, 2);
+    expect(result.content[0].text).toBe(prefixLinesForEditMode("a\nb", 79, mode) + note);
+    expect(result.details).toMatchObject({ displayContent: { text: "a\nb" }, contextFooter: note });
+  }
+  const literal = { content: [{ type: "text", text: "a" + note }] };
+  applyTextEnrichment(literal, 1, [], "text", 80);
+  expect(literal.content[0].text).toContain("3|[34 more");
+});
+
+it("anchors only truncation content", () => {
+  const result = { content: [{ type: "text", text: "a\n\n[Showing lines 1-1 of 9. Use offset=2 to continue.]" }],
+    details: { truncation: { truncated: true, content: "a" } } };
+  applyTextEnrichment(result, 1, [], "text");
+  expect(result.content[0].text).toMatch(/^1\|a\n\n\[Showing/);
+});

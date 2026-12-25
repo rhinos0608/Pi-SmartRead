@@ -560,7 +560,9 @@ async function interceptContextualRead(
    if (!existsSync(fullPath)) return result;
 
    attachReadEvidence(result, { fullPath, ctx, normalizedParams, displayStartLine, opts });
-   await appendReadEnrichment(result, { fullPath, cwd, ctx, displayStartLine, editMode });
+   await appendReadEnrichment(result, { fullPath, cwd, ctx, displayStartLine, editMode,
+      limit: typeof normalizedParams.limit === "number" ? normalizedParams.limit : undefined,
+   });
 
    return result;
 }
@@ -605,6 +607,7 @@ function attachReadEvidence(result: HookResponse, args: EvidenceArgs): void {
 }
 
 interface EnrichmentArgs {
+   limit?: number;
    fullPath: string;
    cwd: string;
    ctx: ExtensionContext;
@@ -633,7 +636,7 @@ async function appendReadEnrichment(result: HookResponse, args: EnrichmentArgs):
       cwd: args.cwd,
       ...reusableSessionGitCache(args.cwd, args.fullPath, args.ctx),
    });
-   applyTextEnrichment(result, args.displayStartLine, contextLines, args.editMode);
+   applyTextEnrichment(result, args.displayStartLine, contextLines, args.editMode, args.limit);
 }
 
 // ── Extended Read Schema ────────────────────────────────────────────

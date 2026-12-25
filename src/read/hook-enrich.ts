@@ -159,35 +159,47 @@ export function applyTextEnrichment(
   displayStartLine: number,
   contextLines: string[],
   editMode: EditMode = "hashline",
+  limit?: number,
 ): void {
    const textContent = result.content.find(
       (c: { type: string }) => c.type === "text",
    ) as { type: "text"; text: string } | undefined;
    if (!textContent) return;
    const originalText = textContent.text;
+   const truncation = result.details?.truncation as import("../evidence/read-evidence.js").TruncationState | undefined;
+   if (truncation?.firstLineExceedsLimit) return;
+   // Pi adds navigation after the requested source. Never strip a literal
+   // note inside the requested range, even when its offset looks plausible.
+   let body = originalText;
+   if (truncation?.truncated && typeof truncation.content === "string"
+      && originalText.startsWith(truncation.content)) {
+      body = truncation.content;
+   } else if (limit !== undefined && limit > 0) {
+      const note = /\n\n\[\d+ more lines in file\. Use offset=(\d+) to continue\.\]$/.exec(originalText);
+      if (note && Number(note[1]) === displayStartLine + limit
+         && originalText.slice(0, note.index).split("\n").length === limit) {
+         body = originalText.slice(0, note.index);
+      }
+   }
+   const footer = originalText.slice(body.length) + contextLines.join("\n");
+   result.details ??= {};
    if (result.details && typeof result.details === "object") {
       (result.details as Record<string, unknown>).displayContent = {
-         text: originalText,
+         text: body,
          startLine: displayStartLine,
       };
    }
    // Only apply anchoring when content doesn't already have anchors.
    // Detect both legacy "42|" and hashline "42ab|" prefixes.
-   const firstFewLines = textContent.text.split("\n", 5).join("\n");
+   const firstFewLines = body.split("\n", 5).join("\n");
    const alreadyAnchored = /^\d+[a-z]{0,2}\|/m.test(firstFewLines);
-   if (!alreadyAnchored) {
-      textContent.text = prefixLinesForEditMode(textContent.text, displayStartLine, editMode);
-   }
+   textContent.text = alreadyAnchored ? body : prefixLinesForEditMode(body, displayStartLine, editMode);
 
    // Preserve footer separately for internal batch reads. Batch packing must
    // keep source text separate from enrichment so evidence, cache, and line
    // numbering continue to describe only rendered file content.
-   if (result.details && typeof result.details === "object" && contextLines.length > 0) {
-      (result.details as Record<string, unknown>).contextFooter = contextLines.join("\n");
-   }
-
-   // Append contextual annotations to direct single-file output.
-   if (contextLines.length > 0) {
-      textContent.text += contextLines.join("\n");
+   if (footer) {
+      result.details.contextFooter = footer;
+      textContent.text += footer;
    }
 }
