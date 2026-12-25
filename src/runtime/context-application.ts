@@ -44,6 +44,14 @@ function isMaskableStaleTool(tool: string): boolean {
   return MASKABLE_STALE_TOOLS.has(tool);
 }
 
+// Match the default string sort's UTF-16 code-unit ordering, independent of locale,
+// so durable notice text and cached prefixes retain exactly the same ordering.
+function compareResourceKeys(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 function staleRecordsByResultId(report: ContextHygieneReport): Map<string, ContextHygieneStaleRecord> {
   const records = new Map<string, ContextHygieneStaleRecord>();
   for (const candidate of report.staleCandidates) {
@@ -55,7 +63,7 @@ function staleRecordsByResultId(report: ContextHygieneReport): Map<string, Conte
       if (!existing || existing.invalidatingMutationEventId > record.invalidatingMutationEventId) {
         records.set(record.originalResultId, record);
       } else if (existing.invalidatingMutationEventId === record.invalidatingMutationEventId) {
-        records.set(record.originalResultId, { ...existing, staleResourceKeys: [...new Set([...existing.staleResourceKeys, ...record.staleResourceKeys])].sort() });
+        records.set(record.originalResultId, { ...existing, staleResourceKeys: [...new Set([...existing.staleResourceKeys, ...record.staleResourceKeys])].sort(compareResourceKeys) });
       }
     }
   }

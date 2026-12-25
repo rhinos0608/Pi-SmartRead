@@ -339,14 +339,19 @@ export interface PipelineState {
 
 // ── Named transforms (executed in order) ─────────────────────────────
 
-function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
-  const event = s.outputEvent;
+function excludesResultResources(s: PipelineState): boolean {
   const lifecycleApplied = mutationApplied(s.details);
   const failedMutation =
-    (lifecycleApplied !== undefined ? !lifecycleApplied : event.isError) &&
+    (lifecycleApplied !== undefined ? !lifecycleApplied : s.outputEvent.isError) &&
     (s.toolName === "write" || s.toolName === "edit" || s.toolName === "transfer" || s.toolName === "graph_mutate");
   const noAppliedPaths = lifecycleApplied === true && s.changedPaths.length === 0;
-  const mutationResources = failedMutation || noAppliedPaths
+  return Boolean(failedMutation || noAppliedPaths);
+}
+
+function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
+  const event = s.outputEvent;
+  const excluded = excludesResultResources(s);
+  const mutationResources = excluded
     ? []
     : mutationResourcesForTool(s.toolName, s.input, s.changedPaths, s.cwd ?? process.cwd());
   if (mutationResources.length > 0) {
@@ -355,8 +360,8 @@ function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
   }
   const metadata = buildContextHygieneMetadata({
     tool: s.toolName,
-    classification: failedMutation || noAppliedPaths ? "read-context" : classificationForTool(s.toolName),
-    resources: failedMutation || noAppliedPaths || event.isError ? [] : contextResourcesForResult(s.toolName, s.input, s.details, s.cwd ?? process.cwd()),
+    classification: excluded ? "read-context" : classificationForTool(s.toolName),
+    resources: excluded || event.isError ? [] : contextResourcesForResult(s.toolName, s.input, s.details, s.cwd ?? process.cwd()),
   });
   state.hygieneTracker.record(metadata, { resultId: s.toolCallId });
 }

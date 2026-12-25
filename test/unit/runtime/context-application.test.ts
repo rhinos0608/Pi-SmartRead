@@ -705,6 +705,32 @@ describe("applyContextHygieneStaleContext", () => {
   });
 
   describe("deduplication by resultId", () => {
+    it("unions same-mutation resource keys in deterministic code-unit order", () => {
+      const messages = [{
+        role: "toolResult", toolCallId: "call-read-1", toolName: "read",
+        content: [{ type: "text", text: "original" }],
+      }];
+      const keys = ["file:/project/z.ts", "file:/project/A.ts", "file:/project/ä.ts", "file:/project/a.ts", "file:/project/z.ts"];
+      const report: ContextHygieneReport = {
+        eventCount: 2, resourceCount: 4, readReuse: [], mutationAfterRead: [],
+        staleCandidates: keys.map((resourceKey) => ({
+          resourceKey, staleEventIds: [1], mutationEventId: 2,
+          reason: "mutation-after-read",
+          staleResults: [buildStaleContextRecord({
+            originalTool: "read", originalResultId: "call-read-1",
+            staleResourceKeys: [resourceKey], invalidatingMutationEventId: 2,
+          })],
+        })),
+        retirementCandidates: [],
+      };
+      const result = applyContextHygieneStaleContext(messages, report);
+      expect(result[0]).toMatchObject({
+        details: { contextHygieneStale: { staleResourceKeys: [
+          "file:/project/A.ts", "file:/project/a.ts", "file:/project/z.ts", "file:/project/ä.ts",
+        ] } },
+      });
+    });
+
     it("keeps record with higher invalidatingMutationEventId when same resultId appears twice", () => {
       const messages = [
         {

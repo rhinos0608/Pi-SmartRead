@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resetSessionState } from "../../src/hook.js";
+import { createFixtureEventHandlers } from "./index-fixture.js";
 
 // Capture the watcher onDirty callback so tests can drive invalidation
 // through the real activation wiring (not a graph-identity helper).
@@ -86,15 +87,13 @@ afterEach(() => {
 
 function makeApi(overrides?: Partial<ExtensionAPI>): { api: ExtensionAPI; registered: Array<{ name: string; execute: any }>; handlers: Record<string, any> } {
   const registered: Array<{ name: string; execute: any }> = [];
-  const handlers: Record<string, any> = {};
+  const { handlers, registerListener } = createFixtureEventHandlers();
   let activeTools = ["bash", "read", "edit", "write", "grep", "find", "ls", "custom"];
   const api = {
     registerTool: (def: { name: string; execute: unknown }) => {
       registered.push(def as any);
     },
-    on: (event: string, handler: any) => {
-      handlers[event] = handler;
-    },
+    on: registerListener,
     getActiveTools: () => activeTools,
     setActiveTools: (toolNames: string[]) => {
       activeTools = toolNames;
