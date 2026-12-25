@@ -117,6 +117,7 @@ async function executeScriptInspect(input: InspectV4Input): Promise<InspectV4Res
                 // Engine's log is already bounded (truncated arg summaries,
                 // host-call-count budget) — reused as-is for audit visibility.
                 callLog: [...scriptResult.callLog],
+                omittedRejectedCalls: scriptResult.omittedRejectedCalls,
                 anchorPath: input.path,
             },
         },

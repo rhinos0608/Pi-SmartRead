@@ -238,7 +238,7 @@ the cascade, and the output says why.
 | --------------- | ------------------------------------------------------------ |
 | `literal`       | Exact substring only. Skips the cascade and semantic search. |
 | `regex`         | Force regex. Zero hits stays zero. Cannot combine with `literal`. |
-| `path`, `glob`  | Scope the search. `path` defaults to the working directory.  |
+| `path`, `glob`  | Scope search. Text globs are relative to `path` (default cwd): `*.ts` immediate children, `**/*.ts` recursive. Structural globs are relative to cwd. |
 | `ignoreCase`    | Case-insensitive matching.                                   |
 | `contextLines`  | Lines around each hit. Default 2, maximum 20.                |
 | `perQueryLimit` | Hits per query. Default 20, maximum 50.                      |
@@ -299,13 +299,14 @@ A chain of dependent lookups then fits in one tool call.
 ```json
 {
   "mode": "script",
-  "script": "const g = await grep('handleAuth', { literal: true }); const r = await read('src/auth.ts'); return { hits: g.totalHits, lines: r.totalLines };"
+  "script": "const g = await grep('submitReport', { path: 'src', glob: '**/*.ts', literal: true, limit: 3 }); if (!g.shown.length) return { hits: [] }; return { hits: await Promise.all(g.shown.slice(0, 3).map(async h => ({ path: h.relFile, line: h.line, source: (await read(h.relFile, { offset: h.line, limit: 8 })).contentText }))) };"
 }
 ```
 
 Scripts can call these functions:
 
-- `grep()`, `read()`, `inspectFile()` and `inspectDir()`
+- `grep(pattern, opts)`, `read(path, opts)`, `inspectFile(path, opts)` and `inspectDir(path, opts)`
+- Inspect host calls use positional arguments, unlike native codemode's `tools.grep({ pattern, ... })` and `tools.read({ path, ... })`. Inspect `grep` returns `shown[]` hits with `relFile` and 1-based `line`; `read` accepts 1-based `offset` and returns `contentText`.
 - `lsp.definition`, `references`, `implementation`, `hover`,
   `documentSymbols`, `workspaceSymbols`, `prepareCallHierarchy`,
   `incomingCalls` and `outgoingCalls`
@@ -602,9 +603,13 @@ Besides its tools, the extension hooks into the Pi session:
   tool carries its own routing snippet and guidelines (`promptSnippet` /
   `promptGuidelines`). It also removes Pi's
   `ls` tool, so the model uses `find` and `grep` instead.
-- **Context hygiene.** After a file changes, earlier reads of that file in
-  the context are replaced with a placeholder. The model then stops
-  reasoning from old source.
+- **Context hygiene.** After a file changes, the mutation result explicitly
+  invalidates earlier read results by ID and resource. Earlier bytes stay
+  intact for prompt-cache reuse only while that exact warning remains later
+  in the active context. Missing, truncated, or older warnings fall back
+  to hard placeholders. Invalidated results are historical only, never
+  current evidence; SmartEdit independently checks current file hashes and
+  evidence coverage before editing.
 - **Doom-loop detection.** Repeated identical calls, stalled tool streaks
   and excessive re-reads trigger a warning with a suggested next step.
 - **Output guard.** Oversized `bash` output is cut to a head and tail

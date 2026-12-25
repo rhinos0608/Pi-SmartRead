@@ -97,9 +97,11 @@ WHEN NOT:
 - answering a single lookup that one grep, read, or inspect call already covers
 - reading full file prose directly (use plain read; script mode returns a synthesized JSON result, not raw file text)
 
+HOST API: inspect scripts call grep(pattern, opts) and read(path, opts) positionally, not with one argument object. Native codemode instead uses tools.grep({ pattern, ... }) and tools.read({ path, ... }). In inspect grep, glob is relative to opts.path (default session cwd): '*.ts' matches immediate children; '**/*.ts' recurses. grep returns shown[] hits with relFile and line (1-based); read returns contentText.
+
 RETURNS: the script's JSON return value plus a bounded per-call audit log naming each op, its args, the path or resource touched, and its status.
 
-EXAMPLE: { mode: "script", script: "const g = await grep(\\"handleAuth\\", { literal: true }); const r = await read(\\"src/auth.ts\\"); return { hits: g.totalHits, lines: r.totalLines };" }`;
+EXAMPLE: {"mode":"script","script":"const g = await grep('submitReport', { path: 'src', glob: '**/*.ts', literal: true, limit: 3 }); if (!g.shown.length) return { hits: [] }; return { hits: await Promise.all(g.shown.slice(0, 3).map(async h => ({ path: h.relFile, line: h.line, source: (await read(h.relFile, { offset: h.line, limit: 8 })).contentText }))) };"}`;
 
 // Flattened schema — providers (e.g. Console Go upstream) require a root
 // JSON Schema of type "object" and reject anyOf unions at the top level.
@@ -111,7 +113,7 @@ const InspectSchema = Type.Object(
                 "file/directory require path. script requires read-only dependent investigation.",
         }),
         path: Type.Optional(Type.String({
-            description: "File/directory or optional script cwd.",
+            description: "File/directory target; optional script metadata anchor only. Relative host paths resolve from session cwd.",
         })),
         analysis: Type.Optional(Type.Union([FileAnalysisSchema, DirectoryAnalysisSchema], {
             description: "Mode-specific only. Cross-mode fields rejected. Use LSP for exact symbols or diagnostics.",
@@ -302,8 +304,8 @@ async function executeScriptBranch(args: ScriptBranchArgs) {
         throw new Error('Error: inspect param "script" must be a non-empty string');
     }
     // `path` is optional in script mode: omitted anchors at cwd.
-    // It acts only as the cwd/default-path anchor for host calls
-    // (reserved slot for a future engine default-dir channel).
+    // It is metadata only (reserved slot for a future default-dir
+    // channel), not a host call cwd or default path override.
     // Per-call relative paths resolve against cwd exactly as
     // direct calls do (host bindings use ctx.cwd), so the anchor
     // is recorded on upstreamDetails.script.anchorPath and never
@@ -518,13 +520,47 @@ async function executeFileOrDirectoryBranch(args: FileOrDirectoryBranchArgs) {
     return respond(await executeInspectV4(inspectInput));
 }
 
+/** Compatibility for an actually observed misplaced compact boolean.
+ * Preserve the one canonical analysis.compact schema and branch semantics.
+ */
+export function prepareInspectCompactArgs(value: unknown): Record<string, unknown> {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("inspect: request must be an object");
+    const input = value as Record<string, unknown>;
+    if (!Object.hasOwn(input, "compact")) return input;
+    function copy(o: unknown, label: string): Record<string, unknown> {
+        if (!o || typeof o !== "object" || Array.isArray(o) ||
+            ![Object.prototype, null].includes(Object.getPrototypeOf(o))) throw new Error("inspect: " + label + " must be plain JSON object");
+        const result: Record<string, unknown> = Object.create(null);
+        for (const k of Reflect.ownKeys(o)) {
+            if (typeof k !== "string") throw new Error("inspect: " + label + " must contain only JSON fields");
+            const d = Object.getOwnPropertyDescriptor(o,k);
+            if (!d || !("value" in d) || !d.enumerable) throw new Error("inspect: " + label + " must contain only JSON fields");
+            result[k] = d.value;
+        }
+        return result;
+    }
+    const out = copy(input, "request");
+    if ((out.mode !== "file" && out.mode !== "directory") || Object.hasOwn(out, "view") || Object.hasOwn(out, "gather")) {
+        throw new Error("inspect: compact belongs in analysis for file/directory mode only");
+    }
+    if (typeof out.compact !== "boolean") throw new Error("inspect: compact must be boolean");
+    const analysis = Object.hasOwn(out, "analysis") ? copy(out.analysis,"analysis") : {};
+    if (Object.hasOwn(analysis, "compact") && analysis.compact !== out.compact) throw new Error("inspect: conflicting compact values; use analysis.compact");
+    analysis.compact = out.compact;
+    out.analysis = analysis;
+    delete out.compact;
+    return out;
+}
+
 export function createInspectV4Tool(opts: InspectToolOptions): ToolDefinition {
     const affordances = opts.affordances === true;
+    const directInputCompat = process.env.PI_SMARTREAD_DIRECT_INPUT_COMPAT !== "0";
     return {
         name: "inspect",
         label: "inspect",
         description: affordances ? INSPECT_AFFORDANCE_DESCRIPTION : INSPECT_V4_DESCRIPTION,
         parameters: (affordances ? InspectAffordanceSchema : InspectSchema) as unknown as Record<string, unknown>,
+        ...(directInputCompat ? { prepareArguments: prepareInspectCompactArgs } : {}),
         async execute(
             toolCallId: string,
             params: InspectParams & Record<string, unknown>,
@@ -533,7 +569,8 @@ export function createInspectV4Tool(opts: InspectToolOptions): ToolDefinition {
             ctx: ExtensionContext,
         ) {
             // Migration errors for legacy params
-            const legacyErr = legacyParamError(params);
+            const normalizedParams = directInputCompat ? prepareInspectCompactArgs(params) : params;
+            const legacyErr = legacyParamError(normalizedParams);
             if (legacyErr) throw new Error(legacyErr);
 
             const sessionFilePath = opts.getSessionFilePath() ?? sessionFileFromContext(ctx);
@@ -543,7 +580,7 @@ export function createInspectV4Tool(opts: InspectToolOptions): ToolDefinition {
             const publish = createPublisher(opts, sessionFilePath);
             const respond: InspectResponder = (details) =>
                 respondWithInspectDetails(details, toolCallId, publish);
-            const raw = params as Record<string, unknown>;
+            const raw = normalizedParams as Record<string, unknown>;
             if (affordances && (raw.view !== undefined || raw.gather !== undefined)) {
                 if (raw.view === undefined) throw new Error('Error: inspect "gather" requires a "view"');
                 const request = validateTaskRequest(raw);

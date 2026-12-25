@@ -26,7 +26,8 @@ With `PI_SMARTREAD_INSPECT_AFFORDANCES=1`, file and directory modes also accept 
 
 ## Host API (the only names a script can call)
 
-- `grep(pattern, opts)`, `read(path, opts)`
+- `grep(pattern, opts)`, `read(path, opts)` take positional first arguments. This differs from native codemode's `tools.grep({ pattern, ... })` and `tools.read({ path, ... })`.
+- `grep` returns `shown[]` hits with `relFile` and 1-based `line`; `read` accepts 1-based `offset` and returns `contentText`. The `glob` filter is relative to `opts.path` (default session cwd): `*.ts` matches immediate children, `**/*.ts` recursively.
 - `inspectFile(path, opts)`, `inspectDir(path, opts)`
 - `lsp.definition/references/implementation/hover/documentSymbols/`
   `prepareCallHierarchy/incomingCalls/outgoingCalls({ path, line, character })`
@@ -39,9 +40,15 @@ No `eval`/`Function`, no `edit`/`write`/`patch` — read-only by construction.
 ## EXAMPLE
 
 ```js
-const g = await grep("handleAuth", { literal: true });
-const refs = await lsp.references({ path: "src/auth.ts", line: 42, character: 10 });
-return { hits: g.totalHits, refs: refs.items.length };
+const g = await grep('submitReport', { path: 'src', glob: '**/*.ts', literal: true, limit: 3 });
+if (!g.shown.length) return { hits: [] };
+return {
+  hits: await Promise.all(g.shown.slice(0, 3).map(async h => ({
+    path: h.relFile,
+    line: h.line,
+    source: (await read(h.relFile, { offset: h.line, limit: 8 })).contentText
+  })))
+};
 ```
 
 ## Budgets (defaults)

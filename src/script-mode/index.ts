@@ -18,6 +18,7 @@ function renderContentText(
     status: ScriptModeResult["status"],
     returnPreview: string,
     callLog: ScriptModeResult["callLog"],
+    omittedRejectedCalls: number,
     errorMessage?: string,
 ): string {
     const lines: string[] = [`Script result (${status}):`, "", returnPreview, "", `Calls (${callLog.length}):`];
@@ -25,6 +26,9 @@ function renderContentText(
         const where = entry.canonicalPathOrResourceId ?? "(no path)";
         lines.push(`  ${i + 1}. ${entry.op} ${entry.status} ${entry.elapsedMs}ms ${where} ${entry.argsSummary}`);
     });
+    if (omittedRejectedCalls > 0) {
+        lines.push(`  ${omittedRejectedCalls} additional rejected attempts omitted (audit cap).`);
+    }
     if (errorMessage) {
         lines.push("", `Error: ${errorMessage}`);
     }
@@ -60,8 +64,9 @@ export async function executeScriptMode(input: ScriptModeInput): Promise<ScriptM
         });
 
         const callLog = [...budget.callLog];
+        const omittedRejectedCalls = budget.omittedRejectedCalls;
         if (outcome.status !== "ok") {
-            const contentText = renderContentText("degraded", "(no return value)", callLog, outcome.errorMessage);
+            const contentText = renderContentText("degraded", "(no return value)", callLog, omittedRejectedCalls, outcome.errorMessage);
             return {
                 status: "degraded",
                 ...(outcome.errorKind ? { errorKind: outcome.errorKind } : {}),
@@ -72,6 +77,7 @@ export async function executeScriptMode(input: ScriptModeInput): Promise<ScriptM
                 truncated: false,
                 workspaceEvidence,
                 callLog,
+                omittedRejectedCalls,
             };
         }
 
@@ -101,7 +107,7 @@ export async function executeScriptMode(input: ScriptModeInput): Promise<ScriptM
             returnValue = { __truncated: true, preview, note: "return value exceeded size cap; preview truncated" };
         }
         const returnPreview = truncated ? JSON.stringify(returnValue) : serialized;
-        const contentText = renderContentText("ok", returnPreview, callLog);
+        const contentText = renderContentText("ok", returnPreview, callLog, omittedRejectedCalls);
         return {
             status: "ok",
             returnValue,
@@ -111,6 +117,7 @@ export async function executeScriptMode(input: ScriptModeInput): Promise<ScriptM
             truncated,
             workspaceEvidence,
             callLog,
+            omittedRejectedCalls,
         };
     } finally {
         budget.dispose();

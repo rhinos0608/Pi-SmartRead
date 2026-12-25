@@ -24,6 +24,8 @@ import {
 import type { ContextGraph } from "./context-graph.js";
 import { getSharedLspInspectionProvider } from "./lsp/lsp-inspection.js";
 import { createGrepTool, GREP_DESCRIPTION } from "./search/grep-tool.js";
+import type { GrepCompactCallGate } from "./search/grep-top-level-lineage.js";
+import { prepareInspectCompactArgs } from "./inspect/inspect-tool.js";
 import { createFindTool } from "./search/find-tool.js";
 import { createLspTool } from "./lsp/lsp-tool.js";
 import { createReadTool } from "./read/unified-read.js";
@@ -140,8 +142,9 @@ export function registerInspectTool(state: ActivationState): void {
   });
 }
 
-export function registerGrepTool(state: ActivationState): void {
+export function registerGrepTool(state: ActivationState, compactContextForCall?: GrepCompactCallGate): void {
   const grepDef = createGrepTool({
+    ...(compactContextForCall ? { compactContextForCall } : {}),
     contextGraph: state.freshGraphGetter,
     resolver: {
       publishInspection: (envelope, sessionFilePath, workspaceRoot) => {
@@ -205,6 +208,7 @@ export function registerCoreTools(pi: ExtensionAPI): void {
         description: tool.description,
         parameters: tool.inputSchema,
         execute: tool.execute,
+        ...(tool.name === "inspect" && process.env.PI_SMARTREAD_DIRECT_INPUT_COMPAT !== "0" ? { prepareArguments: prepareInspectCompactArgs } : {}),
         ...(promptSnippet !== undefined ? { promptSnippet } : {}),
         ...(promptGuidelines !== undefined ? { promptGuidelines } : {}),
       }),

@@ -94,4 +94,6 @@ export interface ScriptModeResult {
     readonly workspaceEvidence: WorkspaceEvidenceEnvelope | null;
     /** Bounded per-call audit log (successes + failures, §5). */
     readonly callLog: readonly HostCallLogEntry[];
+    /** Number of additional rejected admission attempts omitted by the audit cap. */
+    readonly omittedRejectedCalls: number;
 }
