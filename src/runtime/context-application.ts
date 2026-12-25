@@ -50,8 +50,12 @@ function staleRecordsByResultId(report: ContextHygieneReport): Map<string, Conte
     for (const record of candidate.staleResults) {
       if (!record.originalResultId || !isMaskableStaleTool(record.originalTool)) continue;
       const existing = records.get(record.originalResultId);
-      if (!existing || existing.invalidatingMutationEventId < record.invalidatingMutationEventId) {
+      // The first mutation makes the entire old result historical; later edits do not
+      // invalidate it again. Keep the earliest proof and union resources for that event.
+      if (!existing || existing.invalidatingMutationEventId > record.invalidatingMutationEventId) {
         records.set(record.originalResultId, record);
+      } else if (existing.invalidatingMutationEventId === record.invalidatingMutationEventId) {
+        records.set(record.originalResultId, { ...existing, staleResourceKeys: [...new Set([...existing.staleResourceKeys, ...record.staleResourceKeys])].sort() });
       }
     }
   }
@@ -83,7 +87,7 @@ const MAX_NOTICE_TOTAL_CHARS = 8192;
 const NOTICE_FIELD = "contextHygieneInvalidations";
 
 function renderInvalidationNotice(record: ContextHygieneStaleRecord): string {
-  return `[SmartRead context invalidation] Entire earlier ${record.originalTool} result ${JSON.stringify(record.originalResultId)} is STALE, not current evidence. Affected resources: ${JSON.stringify(record.staleResourceKeys)}. ${renderStaleContextPlaceholder(record)} Treat that entire earlier result as historical only; re-read before relying on it or editing.`;
+  return `[SmartRead context invalidation] Entire earlier ${record.originalTool} result ${JSON.stringify(record.originalResultId)} is STALE, not current evidence. Affected resources: ${JSON.stringify(record.staleResourceKeys)}. Re-read before relying on it or editing.`;
 }
 
 /** Append once, on the invalidating tool result itself, never to old context. */

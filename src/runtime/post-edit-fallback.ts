@@ -40,7 +40,6 @@ export interface PostEditFallbackOptions {
 }
 
 const DEFAULT_WAIT_MS = 3000;
-const DEFAULT_POLL_INTERVAL_MS = 150;
 const MAX_DIAGNOSTIC_LINES = 12;
 
 const SEVERITY_NAMES: Record<number, string> = {
@@ -55,10 +54,6 @@ function severityName(severity: number | undefined): string {
   return SEVERITY_NAMES[severity] ?? "note";
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((res) => setTimeout(res, ms));
-}
-
 /**
  * Format a bounded (<= MAX_DIAGNOSTIC_LINES lines) diagnostics block for
  * appending to tool_result content.
@@ -66,52 +61,20 @@ function sleep(ms: number): Promise<void> {
 export function formatDiagnosticsBlock(diagnostics: LSPDiagnostic[], filePath: string): string | undefined {
   if (diagnostics.length === 0) return undefined;
   const lines: string[] = [`[LSP diagnostics: ${filePath}]`];
-  const maxEntries = MAX_DIAGNOSTIC_LINES - 1; // reserve the header line
-  const shown = diagnostics.slice(0, maxEntries);
+  // Exact duplicate findings from multiple publishing servers carry no new signal.
+  const unique = [...new Map(diagnostics.map(d => [JSON.stringify([d.range, d.severity, d.message]), d])).values()];
+  const maxEntries = MAX_DIAGNOSTIC_LINES - (unique.length > MAX_DIAGNOSTIC_LINES - 1 ? 2 : 1);
+  const shown = unique.slice(0, maxEntries);
   for (const d of shown) {
     const loc = d.range ? `${d.range.start.line + 1}:${d.range.start.character + 1}` : "?";
     const message = d.message.replace(/\r\n?|\n/g, " ");
     lines.push(`  ${severityName(d.severity)} ${loc} ${message}`);
   }
-  const remaining = diagnostics.length - shown.length;
+  const remaining = unique.length - shown.length;
   if (remaining > 0 && lines.length < MAX_DIAGNOSTIC_LINES) {
     lines.push(`  ...and ${remaining} more`);
   }
   return lines.join("\n");
-}
-
-/**
- * Poll bridge.getDiagnostics for up to `waitMs`, returning as soon as a
- * non-empty result shows up (i.e. the server pushed publishDiagnostics for
- * this file), or the last (possibly empty) result once the deadline passes.
- *
- * We poll the cached getDiagnostics() accessor rather than subscribing to
- * onNotification directly: LSPBridge (the public, cross-manager surface)
- * does not expose per-connection notification subscription, and
- * getDiagnostics already returns the same cache that publishDiagnostics
- * populates — polling it avoids reimplementing that plumbing.
- */
-async function waitForDiagnostics(
-  bridge: { getDiagnostics(filePath: string, root: string): Promise<LSPDiagnostic[]> },
-  filePath: string,
-  root: string,
-  opts: PostEditFallbackOptions,
-): Promise<LSPDiagnostic[]> {
-  const waitMs = opts.waitMs ?? DEFAULT_WAIT_MS;
-  const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-  const deadline = Date.now() + waitMs;
-  let last: LSPDiagnostic[] = [];
-  while (true) {
-    try {
-      last = await bridge.getDiagnostics(filePath, root);
-    } catch {
-      return [];
-    }
-    if (last.length > 0) return last;
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return last;
-    await sleep(Math.min(pollIntervalMs, remaining));
-  }
 }
 
 /**
@@ -131,6 +94,8 @@ export async function runPostEditDiagnosticsFallback(
     if (event.toolName !== "write" && event.toolName !== "edit") return undefined;
     if (!event.toolCallId) return undefined;
     if (isDiagnosticsClaimed(event.toolCallId)) return undefined;
+    // Defensive idempotence if native events run through this hook twice.
+    if (event.content?.some(block => typeof block === "object" && block !== null && "text" in block && typeof block.text === "string" && block.text.startsWith("[LSP diagnostics:"))) return undefined;
 
     const rawPath = event.input?.path;
     if (typeof rawPath !== "string" || !rawPath) return undefined;
@@ -157,7 +122,11 @@ export async function runPostEditDiagnosticsFallback(
       return undefined;
     }
 
-    const diagnostics = await waitForDiagnostics(bridge, resolvedPath, root, opts);
+    // Cached publishDiagnostics may refer to the pre-edit version.
+    // Use the bridge's existing freshness-checked semantic outcome only.
+    const outcome = await bridge.getFreshDiagnosticsOutcome(resolvedPath, root, { timeoutMs: opts.waitMs ?? DEFAULT_WAIT_MS });
+    if (outcome.status !== "confirmed") return undefined;
+    const diagnostics = outcome.diagnostics;
     if (!diagnostics || diagnostics.length === 0) return undefined;
 
     const block = formatDiagnosticsBlock(diagnostics, rawPath);
