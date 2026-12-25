@@ -39,6 +39,7 @@ import { invalidateFsScanCache } from "./workspace/fs-scan-cache.js";
 import {
   canonicalizeWorkspaceRoot,
   validateMutationDetails,
+  validateInspectionEnvelope,
   type MutationDetails,
 } from "@rhinos0608/pi-workspace-protocol";
 import { getLSPBridge } from "./lsp/lsp-bridge.js";
@@ -69,6 +70,27 @@ export function resourcesForTool(
   if (typeof input.filePath === "string") return [buildFileResource(canonicalResourcePath(input.filePath, workspaceRoot))];
   if (typeof input.relative_path === "string") return [buildFileResource(canonicalResourcePath(input.relative_path, workspaceRoot))];
   return [];
+}
+
+/** Search scope is not proof that a file was returned. Prefer the actual
+ * rendered resource envelope and ignore empty, errored or foreign results. */
+export function contextResourcesForResult(
+  toolName: string,
+  input: Record<string, unknown>,
+  details: Record<string, unknown>,
+  workspaceRoot: string,
+): ContextHygieneResource[] {
+  if (["read", "read_files", "grep", "search", "symbol", "repo_map"].includes(toolName)) {
+    if (details.workspaceEvidence !== undefined) {
+      const parsed = validateInspectionEnvelope(details.workspaceEvidence);
+      if (!parsed.ok || parsed.value.canonicalWorkspaceRoot !== canonicalizeWorkspaceRoot(workspaceRoot)) return [];
+      return parsed.value.resources.filter(r => r.coverage !== "metadata-only")
+        .map(r => buildFileResource(canonicalResourcePath(r.canonicalPath, workspaceRoot)));
+    }
+    // A search input can be a directory, a glob or a file with zero hits.
+    if (toolName !== "read" && toolName !== "read_files") return [];
+  }
+  return resourcesForTool(toolName, input, workspaceRoot);
 }
 
 /**
@@ -323,7 +345,8 @@ function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
   const failedMutation =
     (lifecycleApplied !== undefined ? !lifecycleApplied : event.isError) &&
     (s.toolName === "write" || s.toolName === "edit" || s.toolName === "transfer" || s.toolName === "graph_mutate");
-  const mutationResources = failedMutation
+  const noAppliedPaths = lifecycleApplied === true && s.changedPaths.length === 0;
+  const mutationResources = failedMutation || noAppliedPaths
     ? []
     : mutationResourcesForTool(s.toolName, s.input, s.changedPaths, s.cwd ?? process.cwd());
   if (mutationResources.length > 0) {
@@ -332,8 +355,8 @@ function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
   }
   const metadata = buildContextHygieneMetadata({
     tool: s.toolName,
-    classification: failedMutation ? "read-context" : classificationForTool(s.toolName),
-    resources: failedMutation ? [] : resourcesForTool(s.toolName, s.input, s.cwd ?? process.cwd()),
+    classification: failedMutation || noAppliedPaths ? "read-context" : classificationForTool(s.toolName),
+    resources: failedMutation || noAppliedPaths || event.isError ? [] : contextResourcesForResult(s.toolName, s.input, s.details, s.cwd ?? process.cwd()),
   });
   state.hygieneTracker.record(metadata, { resultId: s.toolCallId });
 }
@@ -677,6 +700,7 @@ export async function runDiagnosticsFallbackStep(s: PipelineState): Promise<void
   if (
     (s.toolName !== "write" && s.toolName !== "edit") ||
     s.outputEvent.isError ||
+    mutationApplied(s.details) === false ||
     !s.toolCallId ||
     isDiagnosticsClaimed(s.toolCallId)
   )
