@@ -148,6 +148,29 @@ export interface TextEnrichmentResult {
    details?: Record<string, unknown>;
 }
 
+/** Separate Pi's navigation footer from attested source without removing literal notes. */
+function sourceBodyForEnrichment(
+   originalText: string,
+   truncation: import("../evidence/read-evidence.js").TruncationState | undefined,
+   displayStartLine: number,
+   limit: number | undefined,
+): string {
+   // Pi adds navigation after the requested source. Never strip a literal
+   // note inside the requested range, even when its offset looks plausible.
+   if (truncation?.truncated && typeof truncation.content === "string"
+      && originalText.startsWith(truncation.content)) {
+      return truncation.content;
+   }
+   if (limit !== undefined && limit > 0) {
+      const note = /\n\n\[\d+ more lines in file\. Use offset=(\d+) to continue\.\]$/.exec(originalText);
+      if (note && Number(note[1]) === displayStartLine + limit
+         && originalText.slice(0, note.index).split("\n").length === limit) {
+         return originalText.slice(0, note.index);
+      }
+   }
+   return originalText;
+}
+
 /**
  * Snapshot displayContent, embed line anchors for the active edit dialect
  * (skip when already anchored), stash contextFooter separately, append
@@ -168,19 +191,7 @@ export function applyTextEnrichment(
    const originalText = textContent.text;
    const truncation = result.details?.truncation as import("../evidence/read-evidence.js").TruncationState | undefined;
    if (truncation?.firstLineExceedsLimit) return;
-   // Pi adds navigation after the requested source. Never strip a literal
-   // note inside the requested range, even when its offset looks plausible.
-   let body = originalText;
-   if (truncation?.truncated && typeof truncation.content === "string"
-      && originalText.startsWith(truncation.content)) {
-      body = truncation.content;
-   } else if (limit !== undefined && limit > 0) {
-      const note = /\n\n\[\d+ more lines in file\. Use offset=(\d+) to continue\.\]$/.exec(originalText);
-      if (note && Number(note[1]) === displayStartLine + limit
-         && originalText.slice(0, note.index).split("\n").length === limit) {
-         body = originalText.slice(0, note.index);
-      }
-   }
+   const body = sourceBodyForEnrichment(originalText, truncation, displayStartLine, limit);
    const footer = originalText.slice(body.length) + contextLines.join("\n");
    result.details ??= {};
    if (result.details && typeof result.details === "object") {

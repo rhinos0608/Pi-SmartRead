@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resetSessionState } from "../../src/hook.js";
+import { createFixtureEventHandlers } from "./index-fixture.js";
 
 // Capture the watcher onDirty callback so tests can drive invalidation
 // through the real activation wiring (not a graph-identity helper).
@@ -24,6 +25,24 @@ const watcherRoots: string[] = [];
 
 // Record getSharedContextGraph invocations to observe dirty consumption.
 const graphCalls: Array<{ root: string; dirty: boolean }> = [];
+
+// Native session_start launches Git work without awaiting it. Track the actual
+// promises in this fixture so Windows can release the child process's cwd
+// before the temporary workspace is removed.
+const startupGitTasks: Promise<unknown>[] = [];
+const activationHandlers: Array<Record<string, (...args: any[]) => any>> = [];
+
+vi.mock("../../src/git/git-context.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/git/git-context.js")>();
+  return {
+    ...actual,
+    buildStartupGitContext: (...args: Parameters<typeof actual.buildStartupGitContext>) => {
+      const task = actual.buildStartupGitContext(...args);
+      startupGitTasks.push(task);
+      return task;
+    },
+  };
+});
 
 vi.mock("../../src/runtime/file-watcher.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../src/runtime/file-watcher.js")>();
@@ -69,6 +88,8 @@ beforeEach(async () => {
   watcherCallbacks.length = 0;
   watcherRoots.length = 0;
   graphCalls.length = 0;
+  startupGitTasks.length = 0;
+  activationHandlers.length = 0;
 
   resetSessionState();
   const mcp = await import("../../src/mcp-registry.js");
@@ -80,21 +101,26 @@ beforeEach(async () => {
   registerExtension = (await import("../../src/index.js")).default;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Let startup's advisory Git work finish, then deliver the real shutdown
+  // event to every activated mock host (all registered listeners, in order).
+  await Promise.allSettled(startupGitTasks);
+  for (const handlers of activationHandlers) {
+    await handlers.session_shutdown?.({ type: "session_shutdown" }, { cwd: workdir });
+  }
   rmSync(workdir, { recursive: true, force: true });
 });
 
 function makeApi(overrides?: Partial<ExtensionAPI>): { api: ExtensionAPI; registered: Array<{ name: string; execute: any }>; handlers: Record<string, any> } {
   const registered: Array<{ name: string; execute: any }> = [];
-  const handlers: Record<string, any> = {};
+  const { handlers, registerListener } = createFixtureEventHandlers();
+  activationHandlers.push(handlers);
   let activeTools = ["bash", "read", "edit", "write", "grep", "find", "ls", "custom"];
   const api = {
     registerTool: (def: { name: string; execute: unknown }) => {
       registered.push(def as any);
     },
-    on: (event: string, handler: any) => {
-      handlers[event] = handler;
-    },
+    on: registerListener,
     getActiveTools: () => activeTools,
     setActiveTools: (toolNames: string[]) => {
       activeTools = toolNames;

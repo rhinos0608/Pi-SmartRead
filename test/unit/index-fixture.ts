@@ -9,12 +9,8 @@ export interface IndexHarness {
 
 type RegisterExtension = (pi: ExtensionAPI) => void | Promise<void>;
 
-/** Shared makeApi fixture: fresh session state + dynamic import + registered/handlers capture. */
-export async function setupExtension(): Promise<IndexHarness> {
-  resetSessionState();
-  const mod = await import("../../src/index.js");
-  const registerExtension = mod.default as unknown as RegisterExtension;
-  const registered: { name: string; execute: unknown }[] = [];
+/** Mock native Pi's ordered multi-handler event dispatch for activation tests. */
+export function createFixtureEventHandlers() {
   const handlers: Record<string, (...args: any[]) => any> = {};
   // Native Pi keeps all event listeners in registration order. In
   // particular, a passive lineage observer must not replace the result pipeline.
@@ -62,6 +58,16 @@ export async function setupExtension(): Promise<IndexHarness> {
       return step(0, undefined);
     };
   };
+  return { handlers, registerListener };
+}
+
+/** Shared makeApi fixture: fresh session state + dynamic import + registered/handlers capture. */
+export async function setupExtension(): Promise<IndexHarness> {
+  resetSessionState();
+  const mod = await import("../../src/index.js");
+  const registerExtension = mod.default as unknown as RegisterExtension;
+  const registered: { name: string; execute: unknown }[] = [];
+  const { handlers, registerListener } = createFixtureEventHandlers();
   const api = {
     registerTool: (definition: { name: string; execute: unknown }) => {
       registered.push(definition);
