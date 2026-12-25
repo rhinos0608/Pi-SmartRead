@@ -11,6 +11,8 @@
  */
 
 import { statSync } from "node:fs";
+import { compactGrepContextSnippets } from "./grep-compact-context.js";
+import type { GrepCompactCallGate } from "./grep-top-level-lineage.js";
 import { dirname, resolve } from "node:path";
 import { Type, type Static } from "@sinclair/typebox";
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -59,7 +61,7 @@ const StructuralSchema = Type.Object({
 
 const GrepOptionProperties = {
     path: Type.Optional(Type.String({ description: "File/directory (default cwd)." })),
-    glob: Type.Optional(Type.String({ description: "File filter, e.g. '*.ts' or 'src/**/*.py'." })),
+    glob: Type.Optional(Type.String({ description: "File filter. Text search: relative to path (or cwd); '*.ts' immediate children, '**/*.ts' recursive. Structural search: relative to cwd." })),
     ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default: false)." })),
     literal: Type.Optional(Type.Boolean({ description: "Exact substring only. Disables auto-regex, BM25 and semantic." })),
     regex: Type.Optional(Type.Boolean({ description: "Valid regex only, no fallback. Conflicts with literal." })),
@@ -104,6 +106,8 @@ export const GREP_DESCRIPTION = "Discover code/text/concepts via pattern or quer
 // ── Factory ─────────────────────────────────────────────────────────
 
 export interface GrepToolOptions {
+    /** Native Pi positive top-level hook gate for render-only compaction. */
+    readonly compactContextForCall?: GrepCompactCallGate;
     readonly resolver?: {
         publishInspection(envelope: unknown, sessionFilePath: string, workspaceRoot: string): void;
     };
@@ -154,6 +158,7 @@ export type GrepTraceEvent =
     | { stage: "post-cap"; pattern: string; text: string; outputTruncated: boolean };
 
 export function createGrepTool(opts: GrepToolOptions): ToolDefinition {
+    const compactContextForCall = opts.compactContextForCall;
     return {
         name: "grep",
         label: "grep",
@@ -167,6 +172,10 @@ export function createGrepTool(opts: GrepToolOptions): ToolDefinition {
             _onUpdate: unknown,
             ctx: ExtensionContext,
         ) {
+            // Consume the hook marker at entry, even for malformed/aborted calls.
+            // Unknown lineage or a failing optional gate leaves original rendering.
+            let compactContext = false;
+            try { compactContext = compactContextForCall?.(toolCallId, ctx, signal) === true && !signal?.aborted; } catch { /* fail closed */ }
             const hasPattern = typeof params.pattern === "string";
             const hasQueries = Array.isArray(params.queries);
             if (hasPattern === hasQueries) {
@@ -267,7 +276,7 @@ export function createGrepTool(opts: GrepToolOptions): ToolDefinition {
 
             if (!hasQueries) {
                 const result = queryResults[0]!;
-                const guarded = applyOutputGuard(formatExecutionOutput(result));
+                const guarded = applyOutputGuard(formatExecutionOutput(result, compactContext));
                 opts.onTraceGrepQuery?.({
                     stage: "post-cap",
                     pattern: result.pattern,
@@ -298,7 +307,7 @@ export function createGrepTool(opts: GrepToolOptions): ToolDefinition {
             }
 
             return {
-                content: [{ type: "text" as const, text: applyOutputGuard(formatBatchOutput(queryResults)).text }],
+                content: [{ type: "text" as const, text: applyOutputGuard(formatBatchOutput(queryResults, compactContext)).text }],
                 details: {
                     workspaceEvidence: evidence,
                     mode: "query",
@@ -804,7 +813,7 @@ function buildEvidence(
 
 // ── Output formatting ──────────────────────────────────────────────
 
-function formatExecutionOutput(result: GrepExecutionResult & GrepJudgeResultExtras): string {
+function formatExecutionOutput(result: GrepExecutionResult & GrepJudgeResultExtras, compactContext = false): string {
     if (result.structuralSearch) {
         return formatStructuralOutput(result);
     }
@@ -825,6 +834,7 @@ function formatExecutionOutput(result: GrepExecutionResult & GrepJudgeResultExtr
                 abstainPointers: result.judgeFallback,
             }
             : undefined,
+        compactContext,
     );
 }
 
@@ -896,7 +906,7 @@ function stripAbstainedProvenance(
     });
 }
 
-function formatBatchOutput(results: GrepExecutionResult[]): string {
+function formatBatchOutput(results: GrepExecutionResult[], compactContext = false): string {
     const header: string[] = [];
     for (let i = 0; i < results.length; i++) {
         const result = results[i]!;
@@ -925,14 +935,16 @@ function formatBatchOutput(results: GrepExecutionResult[]): string {
     // renders only for genuinely matchless batches.
     if (shown.length === 0 && abstainedIndexes.size === 0) header.push("(no matches for any query)");
     else {
-        for (const hit of shown) {
+        const snippets = compactContext ? compactGrepContextSnippets(shown) : undefined;
+        for (const [index, hit] of shown.entries()) {
             const matched = (hit as { matchedQueries?: string[] }).matchedQueries;
             const range = hit.endLine > hit.line ? `L${hit.line}-${hit.endLine}` : `L${hit.line}`;
             const suffix = matched && matched.length > 0
                 ? `  matched queries: ${matched.map((q) => `"${q}"`).join(", ")}`
                 : "";
             header.push(`${hit.relFile}  ${range}  ${hit.name}${suffix}`);
-            if (hit.snippet) header.push(hit.snippet);
+            const snippet = snippets?.[index] ?? hit.snippet;
+            if (snippet) header.push(snippet);
         }
     }
     if (truncated) header.push(`(truncated: showing ${shown.length} of ${total}${totalIsLowerBound ? "+" : ""} deduplicated hits; reduce maxResults, contextLines, or queries for more)`);
@@ -967,6 +979,7 @@ function formatOutput(
         abstainMessage?: string;
         abstainPointers?: GrepHit[];
     },
+    compactContext = false,
 ): string {
     const engineStr = engines.join(" + ");
     const judgedSuffix = judgeExtra ? ", judged" : "";
@@ -989,7 +1002,8 @@ function formatOutput(
     }
 
     const showProvenance = shouldShowPerHitEngines(shown);
-    for (const hit of shown) {
+    const snippets = compactContext ? compactGrepContextSnippets(shown) : undefined;
+    for (const [index, hit] of shown.entries()) {
         const symbolPart = hit.name ? `  ${hit.name}` : "";
         const lineRange = hit.endLine > hit.line ? `L${hit.line}-${hit.endLine}` : `L${hit.line}`;
         const provenance = showProvenance && hit.engines.length > 0 ? `  [${hit.engines.join("+")}]` : "";
@@ -997,8 +1011,9 @@ function formatOutput(
             ? `  p=${((hit as JudgedGrepHit).judgeP as number).toFixed(2)}`
             : "";
         lines.push(`${hit.relFile}  ${lineRange}${symbolPart}${provenance}${judgeP}`);
-        if (hit.snippet) {
-            lines.push(hit.snippet);
+        const snippet = snippets?.[index] ?? hit.snippet;
+        if (snippet) {
+            lines.push(snippet);
         }
         lines.push("");
     }

@@ -771,6 +771,39 @@ async function handleSingleRead(single: SingleFileReadParams, b: ReadBranchCtx):
   );
 }
 
+/** Accept the familiar whole-file shorthand without altering the batch
+ * renderer, evidence collection or existing range/selector checks. */
+function normalizeCompatPaths(value: unknown): MultiFileReadParams["paths"] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 100 ||
+      Reflect.ownKeys(value).length !== value.length + 1) {
+    throw new Error("paths must contain 1-100 file paths or range objects");
+  }
+  const result: MultiFileReadParams["paths"] = [];
+  for (let i = 0; i < value.length; i++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+    if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) throw new Error("paths must be a dense JSON array");
+    const entry = descriptor.value;
+    if (typeof entry === "string") {
+      if (!entry.trim()) throw new Error(`paths[${i}] must be a non-empty file path`);
+      result.push({path:entry}); continue;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+        ![Object.prototype,null].includes(Object.getPrototypeOf(entry))) throw new Error(`paths[${i}] must be a file path or range object`);
+    const raw: Record<string,unknown> = {};
+    for (const k of Reflect.ownKeys(entry)) {
+      if (typeof k !== "string" || !["path","offset","limit"].includes(k)) throw new Error(`unknown paths[${i}] field: ${String(k)}`);
+      const d = Object.getOwnPropertyDescriptor(entry,k);
+      if (!d || !("value" in d) || !d.enumerable) throw new Error(`paths[${i}] must contain only JSON fields`);
+      raw[k] = d.value;
+    }
+    if (typeof raw.path !== "string" || !raw.path.trim()) throw new Error(`paths[${i}].path must be non-empty`);
+    requirePositiveInteger(raw.offset, `paths[${i}].offset`);
+    requirePositiveInteger(raw.limit, `paths[${i}].limit`);
+    result.push({ path:raw.path, ...(raw.offset!==undefined?{offset:raw.offset as number}:{}), ...(raw.limit!==undefined?{limit:raw.limit as number}:{}) });
+  }
+  return result;
+}
+
 function validatePathsEntries(multi: MultiFileReadParams): void {
   if (multi.paths.length === 0) throw new Error("paths must contain at least one file");
   for (const [index, request] of multi.paths.entries()) {
@@ -784,14 +817,15 @@ function createBatchReadTool(b: ReadBranchCtx) {
   return createReadManyTool(singleReadFactory, { publishInspection: b.opts?.publishInspection, editMode: b.opts?.editMode });
 }
 
-async function handlePathsRead(multi: MultiFileReadParams, b: ReadBranchCtx): Promise<unknown> {
+async function handlePathsRead(multi: MultiFileReadParams, b: ReadBranchCtx, directInputCompat = false): Promise<unknown> {
   const raw = multi as unknown as Record<string, unknown>;
   const foreignErr = rejectForeignKeys(raw, "paths", PATHS_KEYS);
   if (foreignErr) throw new Error(foreignErr);
-  validatePathsEntries(multi);
+  const paths = directInputCompat ? normalizeCompatPaths(multi.paths) : multi.paths;
+  validatePathsEntries({ paths });
   const manyTool = createBatchReadTool(b);
   return manyTool.execute(b.toolCallId, {
-    files: multi.paths,
+    files: paths,
     stopOnError: multi.stopOnError,
   } as never, b.signal, b.onUpdate as never, b.ctx);
 }
@@ -807,11 +841,20 @@ async function handlePathsRead(multi: MultiFileReadParams, b: ReadBranchCtx): Pr
  * with coverage semantics that determine patch authority.
  */
 export function createExtendedReadTool(opts?: WrapReadToolOptions): ToolDefinition {
+  const directInputCompat = process.env.PI_SMARTREAD_DIRECT_INPUT_COMPAT !== "0";
+  const parameters = directInputCompat
+    ? { ...ReadSchema, properties: { ...ReadSchema.properties,
+        paths: Type.Optional(Type.Array(Type.Union([
+          Type.String({ minLength: 1, description: "Whole known file path." }),
+          PathEntrySchema,
+        ]), { minItems: 1, maxItems: 100, description: "Known files in exact listed order (max 100): strings for whole files, objects {path,offset?,limit?} for ranges." })),
+      } }
+    : ReadSchema;
   return {
     name: "read",
     label: "read",
     description: "Read already-known source content with strong workspace evidence: known file, paths[] or qualified symbol. Large unsliced files may yield AST outlines. Use offset/limit or symbol for detail. Only complete rendered batch blocks grant strong edit evidence. Use grep to discover files/text, LSP for definitions/references, inspect for structure.",
-    parameters: ReadSchema as unknown as Record<string, unknown>,
+    parameters: parameters as unknown as Record<string, unknown>,
 
     async execute(
       toolCallId: string,
@@ -832,7 +875,7 @@ export function createExtendedReadTool(opts?: WrapReadToolOptions): ToolDefiniti
       const branch: ReadBranchCtx = { toolCallId, signal, onUpdate, ctx, opts };
       if (hasSymbol) return handleSymbolRead(params as SymbolReadParams, branch);
       if (hasPath) return handleSingleRead(params as SingleFileReadParams, branch);
-      return handlePathsRead(params as MultiFileReadParams, branch);
+      return handlePathsRead(params as MultiFileReadParams, branch, directInputCompat);
     },
   } as unknown as ToolDefinition;
 }

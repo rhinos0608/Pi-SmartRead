@@ -7,6 +7,7 @@
  */
 import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
   validateStrictRequest,
@@ -158,6 +159,7 @@ function connLanguages(c: ExecutorConnection): string[] {
 function provenanceLanguage(conn: ExecutorConnection, languageId: string | null, itemHint?: string | null): string {
   const langs = connLanguages(conn);
   if (itemHint && langs.includes(itemHint)) return itemHint;
+  if (languageId && langs.includes(languageId)) return languageId;
   return conn.languageId ?? conn.languageIds?.[0] ?? languageId ?? "unknown";
 }
 
@@ -240,14 +242,15 @@ function resolveEffectiveRequestScope(args: {
     return { root: canonicalDetected, path: canonicalPath };
   }
   // Only a bounded marker search that found no project root may use the
-  // containing directory as a standalone TypeScript/JavaScript project.
-  if (typescriptRoute && canonicalDetected === null) {
+  // containing directory as a standalone TypeScript/JavaScript or Metal project.
+  if ((typescriptRoute || languageId === "metal") && canonicalDetected === null) {
     const containingDirectory = dirname(canonicalPath);
     if (isPathWithin(canonicalSessionRoot, containingDirectory)) {
       return { root: containingDirectory, path: canonicalPath };
     }
   }
-  return { root: baseRoot, path: resolvedPath };
+  // Match the canonical URI used by didOpen, including symlinked workspace roots.
+  return { root: baseRoot, path: canonicalPath };
 }
 
 function toUri(path: string): string {
@@ -798,6 +801,8 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
     purpose: "request",
     allowInstall: false,
     ...(knownFilePath ? { knownFilePath } : {}),
+    ...(languageId === "cpp" && r.path?.toLowerCase().endsWith(".inc") && (!r.server || r.server === "clangd")
+      ? { initializationOptions: { fallbackFlags: ["-xc++"] } } : {}),
     ...(r.server ? { descriptorId: r.server } : {}),
   };
   try {
@@ -1053,6 +1058,9 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
         operation: r.operation,
         method,
         server: info,
+        ...(r.path && !r.server ? { error: languageId
+          ? { code: "no-session", message: `No active ${languageId} server for this file. Check /lsp status and server configuration before retrying.` }
+          : { code: "unmapped-file", message: "No LSP language mapping for this file. Use read or grep for source inspection. Retrying after indexing will not help." } } : {}),
         result: null,
         meta: { truncated: false },
       };
@@ -1091,6 +1099,9 @@ export async function executeLspOperation(req: unknown, deps: ExecutorDeps = {})
           supported = ((c as unknown as { capabilities: Record<string, boolean> }).capabilities)[def.capability] !== false;
         }
       } catch { supported = null; }
+      // Push-only servers do not advertise textDocument/diagnostic.
+      // The broker independently gates pull requests and tracks push receipts.
+      if (supported === false && r.operation === "diagnostics" && (c.getDiagnosticsBroker?.() as BrokerLike | undefined)?.readPush) return null;
       if (supported === false) {
         return {
           status: classifyStatus({ kind: "unsupported" }),
@@ -1465,6 +1476,11 @@ interface BrokerLike {
   getPullState?(filePath: string): { resultId: string | null } | null;
 }
 
+function typescriptDiagnosticsBudget(path?: string): number {
+  // A cold TS project can publish after the first second of semantic startup.
+  return path && /\.[cm]?[jt]sx?$/i.test(path) ? 2500 : 900;
+}
+
 async function runDiagnostics(
   conn: ExecutorConnection,
   r: StrictRequest,
@@ -1555,6 +1571,7 @@ async function runDiagnostics(
   }
   // diagnostics(path): strongest file answer — pull when available, else push cache.
   let res: { source: string; diagnostics: unknown[]; receipt: number | null; resultId: string | null; version: number | null; confirmed: boolean } | null = null;
+  const deadline = Date.now() + Math.min(typescriptDiagnosticsBudget(r.path), timeoutMs);
   if (broker?.pullDocument) {
     try {
       const uri = toUri(r.path as string);
@@ -1579,6 +1596,17 @@ async function runDiagnostics(
   } else {
     res = broker?.readPush?.(r.path as string) ?? null;
   }
+  // A newly opened document may receive its first publication after didOpen.
+  // Bound the wait to the remaining request budget and never infer clean from silence.
+  const version = conn.getDocumentReceipt?.(r.path as string)?.version;
+  const stalePush = () => res?.source === "push" && res.version != null && version != null && res.version !== version;
+  if (broker?.readPush && conn.prepareDocument) {
+    while ((!res?.confirmed || stalePush()) && Date.now() < deadline) {
+      await delay(Math.min(40, Math.max(1, deadline - Date.now())), undefined, { signal });
+      res = broker.readPush(r.path as string);
+    }
+  }
+  if (stalePush() && res) res = { ...res, confirmed: false };
   if (!res) {
     const legacy = conn.getDiagnostics?.(r.path as string) ?? [];
     res = { source: "push", diagnostics: legacy, receipt: null, resultId: null, version: null, confirmed: false };

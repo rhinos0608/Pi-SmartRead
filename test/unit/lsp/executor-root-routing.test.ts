@@ -450,3 +450,31 @@ describe("strict LSP root routing for nested Rust Cargo projects", () => {
     expect(env.server?.projectRoot).toBe(resolve(sessionRoot));
   });
 });
+
+it("routes C++ include fragments with fallback flags and explains unmapped text", async () => {
+  const cwd = tempRoot("lsp-fragment-");
+  const acquire = vi.fn(async () => null);
+  const deps = { cwd, acquire };
+  await executeLspOperation({ operation: "documentSymbols", path: "engine/metal/src/engine/loop.inc" }, deps);
+  expect(acquire).toHaveBeenCalledWith(expect.any(String), "cpp", expect.objectContaining({
+    initializationOptions: { fallbackFlags: ["-xc++"] },
+  }));
+  const shader = await executeLspOperation({ operation: "documentSymbols", path: "notes.txt" }, deps);
+  expect(shader.error?.code).toBe("unmapped-file");
+  expect(acquire).toHaveBeenCalledTimes(1);
+});
+
+it("routes historical Pi source types without treating all .txt files as CMake", async () => {
+  const cwd = tempRoot("lsp-routing-");
+  const { detectLanguageId } = await import("../../../src/language-intelligence/language-intelligence-runtime.js");
+  const { detectLanguageFromExtension } = await import("../../../src/lsp/lsp-types.js");
+  for (const [file, language] of Object.entries({
+    "a.cjs": "javascript", "a.mjs": "javascript", "a.js": "javascript", "a.ts": "typescript",
+    "a.cpp": "cpp", "a.hpp": "cpp", "engine/metal/src/loop.inc": "cpp",
+    "a.metal": "metal", "CMakeLists.txt": "cmake", "module.cmake": "cmake", "a.txt": null,
+    "a.py": "python", "a.rs": "rust",
+  })) {
+    expect(detectLanguageId(join(cwd, file)), file).toBe(language);
+    expect(detectLanguageFromExtension(join(cwd, file)), file).toBe(language);
+  }
+});

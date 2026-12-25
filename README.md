@@ -238,7 +238,7 @@ the cascade, and the output says why.
 | --------------- | ------------------------------------------------------------ |
 | `literal`       | Exact substring only. Skips the cascade and semantic search. |
 | `regex`         | Force regex. Zero hits stays zero. Cannot combine with `literal`. |
-| `path`, `glob`  | Scope the search. `path` defaults to the working directory.  |
+| `path`, `glob`  | Scope search. Text globs are relative to `path` (default cwd): `*.ts` immediate children, `**/*.ts` recursive. Structural globs are relative to cwd. |
 | `ignoreCase`    | Case-insensitive matching.                                   |
 | `contextLines`  | Lines around each hit. Default 2, maximum 20.                |
 | `perQueryLimit` | Hits per query. Default 20, maximum 50.                      |
@@ -299,13 +299,14 @@ A chain of dependent lookups then fits in one tool call.
 ```json
 {
   "mode": "script",
-  "script": "const g = await grep('handleAuth', { literal: true }); const r = await read('src/auth.ts'); return { hits: g.totalHits, lines: r.totalLines };"
+  "script": "const g = await grep('submitReport', { path: 'src', glob: '**/*.ts', literal: true, limit: 3 }); if (!g.shown.length) return { hits: [] }; return { hits: await Promise.all(g.shown.slice(0, 3).map(async h => ({ path: h.relFile, line: h.line, source: (await read(h.relFile, { offset: h.line, limit: 8 })).contentText }))) };"
 }
 ```
 
 Scripts can call these functions:
 
-- `grep()`, `read()`, `inspectFile()` and `inspectDir()`
+- `grep(pattern, opts)`, `read(path, opts)`, `inspectFile(path, opts)` and `inspectDir(path, opts)`
+- Inspect host calls use positional arguments, unlike native codemode's `tools.grep({ pattern, ... })` and `tools.read({ path, ... })`. Inspect `grep` returns `shown[]` hits with `relFile` and 1-based `line`; `read` accepts 1-based `offset` and returns `contentText`.
 - `lsp.definition`, `references`, `implementation`, `hover`,
   `documentSymbols`, `workspaceSymbols`, `prepareCallHierarchy`,
   `incomingCalls` and `outgoingCalls`
@@ -339,6 +340,21 @@ encoding. The response reports that encoding in `server.positionEncoding`.
 ```json
 { "operation": "goToDefinition", "path": "src/auth.ts", "position": { "line": 41, "character": 9 } }
 ```
+
+For a known file, start with `{"operation":"documentSymbols","path":"src/auth.ts"}`.
+Use a returned `selectionRange.start` as the position for hover or references.
+Pi shows a short summary. Expand the result to see the full response.
+Symbol lists and references default to 20 entries per page. Pass `limit` to
+change that, or repeat the same request with `cursor` set to `meta.nextCursor`.
+Pathless workspace searches require a live session at the returned project root.
+File diagnostics can use a confirmed publication from a push-only server.
+A `not_ready` response means diagnostics are still unconfirmed.
+
+Metal shaders use `metal-analyzer` and CMake files use `neocmakelsp stdio`.
+Install these executables on PATH. Only `CMakeLists.txt` and `.cmake` select
+CMake. C++ include fragments under `cpp/`, `cxx/` and `engine/metal/` use
+clangd with a C++ fallback. Background indexing is disabled for the default
+clangd profile, so cross-file reference lists may be incomplete.
 
 | Family     | Operations                                                         |
 | ---------- | ------------------------------------------------------------------ |
@@ -545,7 +561,7 @@ server for a file, it tries these sources in order:
 5. Otherwise, a degraded result. No process is started.
 
 The catalog covers TypeScript and JavaScript, Python, Rust, Go, C and C++,
-C#, Java, PHP, Bash, JSON, YAML, HTML, CSS, Lua and Ruby. The full list is
+C#, Java, PHP, Bash, JSON, YAML, HTML, CSS, Lua, Ruby, Metal and CMake. The full list is
 in [`language-server-catalog.ts`][catalog]. SmartRead can install these
 servers itself, at fixed versions:
 
@@ -587,9 +603,13 @@ Besides its tools, the extension hooks into the Pi session:
   tool carries its own routing snippet and guidelines (`promptSnippet` /
   `promptGuidelines`). It also removes Pi's
   `ls` tool, so the model uses `find` and `grep` instead.
-- **Context hygiene.** After a file changes, earlier reads of that file in
-  the context are replaced with a placeholder. The model then stops
-  reasoning from old source.
+- **Context hygiene.** After a file changes, the mutation result explicitly
+  invalidates earlier read results by ID and resource. Earlier bytes stay
+  intact for prompt-cache reuse only while that exact warning remains later
+  in the active context. Missing, truncated, or older warnings fall back
+  to hard placeholders. Invalidated results are historical only, never
+  current evidence; SmartEdit independently checks current file hashes and
+  evidence coverage before editing.
 - **Doom-loop detection.** Repeated identical calls, stalled tool streaks
   and excessive re-reads trigger a warning with a suggested next step.
 - **Output guard.** Oversized `bash` output is cut to a head and tail

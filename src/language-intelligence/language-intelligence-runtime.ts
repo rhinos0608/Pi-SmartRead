@@ -93,7 +93,7 @@ const EXT_MAP = buildExtensionMap();
 
 export function detectLanguageId(filePath: string): string | null {
   const ext = extname(filePath).toLowerCase();
-  if (!ext) {
+  if (!ext || basename(filePath) === "CMakeLists.txt") {
     // also handle bare filenames via catalog filenames
     const base = basename(filePath);
     for (const desc of LANGUAGE_SERVER_CATALOG) {
@@ -101,6 +101,12 @@ export function detectLanguageId(filePath: string): string | null {
     }
     return null;
   }
+  // Include fragments are ambiguous outside C++ source trees.
+  if (/(?:^|\/)(?:cpp|cxx|engine\/metal)\/.*\.inc$/.test(filePath.toLowerCase().replaceAll("\\", "/"))) return "cpp";
+  if ([".cpp", ".cxx", ".cc", ".hpp", ".hh", ".hxx"].includes(ext)) return "cpp";
+  if ([".js", ".mjs", ".cjs"].includes(ext)) return "javascript";
+  if (ext === ".jsx") return "javascriptreact";
+  if (ext === ".tsx") return "typescriptreact";
   return EXT_MAP.get(ext) ?? null;
 }
 

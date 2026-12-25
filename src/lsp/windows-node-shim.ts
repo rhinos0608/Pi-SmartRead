@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { win32 } from "node:path";
+import { resolveLspNodeRuntime } from "./node-runtime.js";
 
 type Launch = { command: string; args: string[] };
 type ShimIO = { exists: (path: string) => boolean; read: (path: string) => string };
@@ -11,7 +12,7 @@ const defaultIo: ShimIO = { exists: existsSync, read: p => readFileSync(p, "utf8
  * language server process rather than a cmd.exe wrapper.
  */
 export function normalizeWindowsNodeShim(command: string, args: string[], cwd: string,
-  env: NodeJS.ProcessEnv, platform = process.platform, node = process.execPath,
+  env: NodeJS.ProcessEnv, platform = process.platform, node: string | null = resolveLspNodeRuntime(env) ?? null,
   io: ShimIO = defaultIo): Launch {
   const original = { command, args };
   if (platform !== "win32") return original;
@@ -41,7 +42,7 @@ export function normalizeWindowsNodeShim(command: string, args: string[], cwd: s
     const match = /"%_prog%"\s+"%dp0%[\\/]([^"\r\n]+\.(?:mjs|cjs|js))"\s+%\*\s*$/mi.exec(content);
     if (!match || !match[1] || /%/.test(match[1])) return original;
     const script = win32.resolve(win32.dirname(shim), match[1]);
-    if (!io.exists(script)) return original;
+    if (!io.exists(script) || !node) return original;
     return { command: node, args: [script, ...args] };
   } catch { return original; }
 }

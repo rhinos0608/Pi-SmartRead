@@ -94,13 +94,16 @@ describe("index extension result pipeline", () => {
       content: [{ type: "text", text: "edited" }],
     });
 
-    expect(result).toBeUndefined();
-    const context = handlers.context!({
-      messages: [
-        { role: "toolResult", toolCallId: "read-a", toolName: "read", content: [{ type: "text", text: "a" }] },
-        { role: "toolResult", toolCallId: "read-b", toolName: "read", content: [{ type: "text", text: "b" }] },
-      ],
-    });
+    expect(result.content[0].text).toBe("edited");
+    expect(result.content.slice(1).map((block: any) => block.text).join("\n")).toContain("STALE, not current evidence");
+    const historical = [
+      { role: "toolResult", toolCallId: "read-a", toolName: "read", content: [{ type: "text", text: "a" }] },
+      { role: "toolResult", toolCallId: "read-b", toolName: "read", content: [{ type: "text", text: "b" }] },
+    ];
+    const completeContext = [...historical, { role: "toolResult", ...result }];
+    expect(handlers.context!({ messages: completeContext })).toBeUndefined();
+    expect(completeContext.slice(0, 2)).toEqual(historical);
+    const context = handlers.context!({ messages: historical });
     expect(context.messages[0].content[0].text).toContain("Stale read context");
     expect(context.messages[1].content[0].text).toContain("Stale read context");
   });
@@ -203,6 +206,22 @@ describe("index extension result pipeline", () => {
     });
 
     expect(result.messages[0].content[0].text).toContain("Stale read context");
+  });
+
+  it("ties anchor-delta invalidation to its mutation result without a historical rewrite", async () => {
+    const { handlers } = harness;
+    const read = { role: "toolResult", toolCallId: "anchor-read", toolName: "read",
+      content: [{ type: "text", text: "old anchors" }] };
+    await handlers.tool_result!({ ...read, input: {path:"src/foo.ts"} });
+    const edit = await handlers.tool_result!({
+      toolName:"edit", toolCallId:"anchor-edit", input:{path:"src/foo.ts"},
+      details:{changedResources:[{canonicalPath:resolve(process.cwd(), "src/foo.ts")}],
+        anchorDelta:{summary:"changed", shifted:2, deleted:0, changed:1}},
+      content:[{type:"text",text:"changed file"}],
+    });
+    expect(edit.content.slice(1).map((block: any) => block.text).join("\n")).toContain("anchor-read");
+    expect(handlers.context!({messages:[read, {role:"toolResult", ...edit}]})).toBeUndefined();
+    expect(handlers.context!({messages:[read]}).messages[0].content[0].text).toContain("Stale read context");
   });
 
   it("uses changedResources.canonicalPath as authoritative mutation paths for multi-file edit (raw input, no top-level path)", async () => {
@@ -420,6 +439,23 @@ describe("index extension result pipeline", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("keeps reads after SmartEdit coverage rejection with an empty inspection ID", async () => {
+    const { handlers } = harness;
+    const input = { path: "dflash2.inc" };
+    const read = { role: "toolResult", toolName: "read", toolCallId: "read-inc", input,
+      content: [{ type: "text", text: "original" }] };
+    await handlers.tool_result!(read);
+    const edit = { toolName: "edit", toolCallId: "reject-inc", input, isError: false,
+      details: { tool: "edit", status: { kind: "rejected", reason: "coverage" },
+        evidenceRef: { inspectionId: "", resourceIds: ["b".repeat(64)] }, changedResources: [] },
+      content: [{ type: "text", text: "rejected: coverage" }] };
+    await handlers.tool_result!(edit);
+    expect(handlers.context!({ messages: [read] })).toBeUndefined();
+    await handlers.tool_result!({ ...edit, toolCallId: "apply-inc", details: {},
+      content: [{ type: "text", text: "edited" }] });
+    expect(handlers.context!({ messages: [read] }).messages[0].content[0].text).toContain("Stale read context");
   });
 
   it("does not mark read context stale for rejected transfer lifecycle details", async () => {

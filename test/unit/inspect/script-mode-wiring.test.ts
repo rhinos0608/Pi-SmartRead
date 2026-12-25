@@ -75,11 +75,38 @@ describe("script schema", () => {
         }
     });
 
+    it("runs the schema example against nested source hits and returns an empty list when absent", async () => {
+        const desc = (makeTool().parameters as any).properties.script.description as string;
+        expect(desc).toContain("grep(pattern, opts) and read(path, opts)");
+        expect(desc).toContain("tools.read({ path, ... })");
+        expect(desc).toContain("'**/*.ts' recurses");
+        const example = JSON.parse(desc.slice(desc.indexOf("EXAMPLE: ") + "EXAMPLE: ".length));
+        expect(example.mode).toBe("script");
+        const { mkdirSync } = await import("node:fs");
+        mkdirSync(join(dir, "src", "http"), { recursive: true });
+        writeFileSync(join(dir, "src", "http", "submit.ts"), "export function submitReport() { return 1; }\n");
+        writeFileSync(join(dir, "src", "http", "routes.ts"), "import { submitReport } from './submit';\n");
+        const result = await runScript(example.script);
+        const details = result.details.upstreamDetails.script;
+        expect(details.status).toBe("ok");
+        expect(details.returnValue.hits).toHaveLength(2);
+        expect(details.returnValue.hits).toEqual(expect.arrayContaining([
+            expect.objectContaining({ path: "src/http/submit.ts", line: 1, source: expect.stringContaining("submitReport") }),
+            expect.objectContaining({ path: "src/http/routes.ts", line: 1, source: expect.stringContaining("submitReport") }),
+        ]));
+        expect(details.callLog).toHaveLength(3);
+        const missing = await runScript(example.script.replace("submitReport", "nonexistentFixtureToken"));
+        expect(missing.details.upstreamDetails.script.returnValue).toEqual({ hits: [] });
+        expect(missing.details.upstreamDetails.script.callLog).toHaveLength(1);
+    });
+
     it("makes path optional at schema level; per-mode requiredness enforced at runtime", async () => {
         const tool = makeTool();
         const schema = tool.parameters as any;
         expect(schema.type).toBe("object");
         expect(schema.properties.path).toBeDefined();
+        expect(schema.properties.path.description).toContain("metadata");
+        expect(schema.properties.path.description).toContain("session cwd");
         expect(schema.required ?? []).not.toContain("path");
         expect(schema.additionalProperties).toBe(false);
         // Runtime: file/directory reject a missing path; script accepts it.
@@ -303,6 +330,24 @@ describe("script end-to-end (real compute)", () => {
         const quota = script.callLog.filter((e: any) => e.status === "quota-exceeded").length;
         expect(ok).toBeLessThanOrEqual(50);
         expect(quota).toBeGreaterThan(0);
+    }, 20_000);
+});
+
+describe("script audit bounds", () => {
+    it("bounds rejected fan-out records while retaining all admitted results and evidence", async () => {
+        const result = await runScript(
+            `const calls = Array.from({ length: 300 }, () => read("f.ts")); const results = await Promise.allSettled(calls); return { fulfilled: results.filter(r => r.status === "fulfilled").length, rejected: results.filter(r => r.status === "rejected").length };`,
+        );
+        const script = result.details.upstreamDetails.script;
+        expect(script.status).toBe("ok");
+        expect(script.returnValue).toEqual({ fulfilled: 5, rejected: 295 });
+        expect(script.callLog.filter((e: any) => e.status === "ok")).toHaveLength(5);
+        expect(script.callLog.filter((e: any) => e.status === "quota-exceeded")).toHaveLength(100);
+        expect(script.omittedRejectedCalls).toBe(195);
+        expect(script.callLog.length + script.omittedRejectedCalls).toBe(300);
+        expect(result.content[0].text).toContain("195 additional rejected attempts omitted");
+        expect(result.details.workspaceEvidence.resources.length).toBeGreaterThan(0);
+        expect(validateInspectionEnvelope(result.details.workspaceEvidence).ok).toBe(true);
     }, 20_000);
 });
 

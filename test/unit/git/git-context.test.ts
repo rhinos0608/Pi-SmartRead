@@ -73,6 +73,15 @@ describe("git-context integration", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it("ignores bulk imports without diluting focused correlations", async () => {
+    const before = await extractCoCommitPairs(root, 10);
+    for (let i = 0; i < 65; i++) writeFileSync(join(root, `bulk-${i}.ts`), "export {};");
+    git(root, ["add", "."]);
+    git(root, ["commit", "-m", "bulk import"]);
+    expect(await extractCoCommitPairs(root, 1)).toEqual([]);
+    expect(await extractCoCommitPairs(root, 10)).toEqual(before);
+  });
+
   it("extracts co-commit pairs from recent history", async () => {
     const pairs = await extractCoCommitPairs(root, 10);
     expect(pairs).toContainEqual(expect.objectContaining({
