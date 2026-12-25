@@ -49,21 +49,20 @@ describe("post-edit LSP diagnostics fallback", () => {
   });
 
   function makeAvailableBridge(diagnostics: LSPDiagnostic[], opts: { emptyFirst?: boolean } = {}) {
-    let calls = 0;
     const openFile = vi.fn(async () => {});
     const updateFile = vi.fn(async () => {});
     const didSave = vi.fn(async () => {});
-    const getDiagnostics = vi.fn(async () => {
-      calls++;
-      if (opts.emptyFirst && calls === 1) return [];
-      return diagnostics;
+    const getDiagnostics = vi.fn(async () => { throw new Error("cached diagnostics must not be queried"); });
+    const getFreshDiagnosticsOutcome = vi.fn(async () => {
+      if (opts.emptyFirst) await new Promise(resolve => setTimeout(resolve, 10));
+      return { status: diagnostics.length ? "confirmed" as const : "empty" as const, diagnostics };
     });
     mockBridge = {
       isAvailable: () => true,
       openFile,
       updateFile,
       didSave,
-      getDiagnostics,
+      getDiagnostics, getFreshDiagnosticsOutcome,
     };
     return { openFile, updateFile, didSave, getDiagnostics };
   }
@@ -169,7 +168,7 @@ describe("post-edit LSP diagnostics fallback", () => {
       openFile,
       updateFile: vi.fn(async () => {}),
       didSave: vi.fn(async () => {}),
-      getDiagnostics: vi.fn(async () => [{ message: "first-use diagnostic", severity: 1 }]),
+      getFreshDiagnosticsOutcome: vi.fn(async () => ({status: "confirmed", diagnostics: [{ message: "first-use diagnostic", severity: 1 }]})),
     };
 
     const result = await runPostEditDiagnosticsFallback({
@@ -229,5 +228,19 @@ describe("post-edit LSP diagnostics fallback", () => {
     expect(block).toBeDefined();
     expect(block!.split("\n")).toHaveLength(2); // header + one normalized line
     expect(block).toContain("line one line two line three line four");
+  });
+  it("does not display stale cached diagnostics or degraded outcomes", async () => {
+    makeAvailableBridge([{message: "stale", severity: 1}]);
+    mockBridge!.getFreshDiagnosticsOutcome = vi.fn(async () => ({status: "degraded", diagnostics: [{message: "unconfirmed"}]}));
+    expect(await runPostEditDiagnosticsFallback({toolName: "write", toolCallId: "stale", input: {path: filePath}, cwd: dir})).toBeUndefined();
+    expect(mockBridge!.getDiagnostics).not.toHaveBeenCalled();
+  });
+  it("deduplicates identical diagnostic coordinates and keeps the omitted-count footer within budget", () => {
+    const issue = {message: "duplicate", severity: 1};
+    expect(formatDiagnosticsBlock([issue, issue], "a.ts")!.split("\n")).toHaveLength(2);
+    const many = Array.from({length: 20}, (_, i) => ({message: "issue " + i, severity: 1}));
+    const block = formatDiagnosticsBlock(many, "a.ts")!;
+    expect(block.split("\n")).toHaveLength(12);
+    expect(block).toContain("...and 10 more");
   });
 });

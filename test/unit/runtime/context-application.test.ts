@@ -802,14 +802,17 @@ describe("durable invalidation notices", () => {
       expect(result[index]?.content[0]?.text).toContain("Stale read context");
     }
   });
-  it("hard-masks when a subsequent invalidation has no new warning", () => {
+  it("does not duplicate already-durable invalidation on subsequent changes", () => {
     const warned = appendContextHygieneInvalidationNotices(mutation, report);
     const later = {...report, staleCandidates: [...report.staleCandidates, {
       ...report.staleCandidates[0]!, mutationEventId: 3, staleResults: [buildStaleContextRecord({
         originalTool: "read", originalResultId: "read-1", staleResourceKeys: ["file:/project/a.ts"],
         invalidatingMutationEventId: 3, invalidatingMutationResultId: "edit-2",
       })]}]};
-    expect(applyContextHygieneStaleContext([read, warned], later)[0]?.content[0]?.text)
-      .toContain("Stale read context");
+    const second = {...mutation, toolCallId: "edit-2"};
+    expect(appendContextHygieneInvalidationNotices(second, later)).toBe(second);
+    const context = [read, warned, second];
+    expect(applyContextHygieneStaleContext(context, later)).toBe(context);
+    expect(applyContextHygieneStaleContext([read, second], later)[0]?.content[0]?.text).toContain("Stale read context");
   });
 });

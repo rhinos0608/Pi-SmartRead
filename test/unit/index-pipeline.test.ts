@@ -6,11 +6,13 @@ import { GUARD_HINT_DEEP_SEARCH } from "../../src/runtime/bash-context-guard.js"
 import { setupExtension, type IndexHarness } from "./index-fixture.js";
 import {
   changedPathsFromDetails,
+  contextResourcesForResult,
   __setBashMisuseHintDetectorForTests,
   handleToolCall,
   handleToolResult,
 } from "../../src/extension-result-pipeline.js";
 import { createActivationState, registerAdvisorySessionReset } from "../../src/extension-lifecycle.js";
+import { PROTOCOL_SCHEMA_VERSION, canonicalizeWorkspaceRoot } from "@rhinos0608/pi-workspace-protocol";
 import { detectBashMisuseHintWithId } from "../../src/runtime/bash-misuse-hint.js";
 
 let harness: IndexHarness;
@@ -40,6 +42,36 @@ describe("index extension result pipeline", () => {
     } finally {
       rmSync(child, { recursive: true, force: true });
     }
+  });
+
+  it("tracks actual returned search resources, not scope paths or empty matches", () => {
+    const root = canonicalizeWorkspaceRoot(process.cwd());
+    const path = resolve(root, "src/index.ts");
+    const envelope = {
+      schemaVersion: PROTOCOL_SCHEMA_VERSION, inspectionId: "a".repeat(64), sessionId: "b".repeat(64),
+      workspaceRoot: root, canonicalWorkspaceRoot: root, createdAt: new Date().toISOString(), mode: "query",
+      resources: [{resourceId: "c".repeat(64), canonicalPath: path, kind: "range", coverage: "search-match", allowedRanges:[{startLine:1,endLine:2}], fresh:false}],
+    };
+    const resources = contextResourcesForResult("grep", {path: "src"}, {workspaceEvidence: envelope}, root);
+    expect(resources).toHaveLength(1);
+    expect(resources[0]?.key).toContain("/src/index.ts");
+    expect(contextResourcesForResult("grep", {path: "src/index.ts"}, {workspaceEvidence:{...envelope,resources:[]}}, root)).toEqual([]);
+    expect(contextResourcesForResult("grep", {path: "src/index.ts"}, {}, root)).toEqual([]);
+    expect(contextResourcesForResult("grep", {path: "src/index.ts"}, {workspaceEvidence:{...envelope,canonicalWorkspaceRoot:resolve(root,"other")}}, root)).toEqual([]);
+  });
+
+  it("does not record errored reads or applied edits without changed resources as stale evidence", async () => {
+    const {handlers} = harness;
+    await handlers.tool_result!({toolName:"read", toolCallId:"failed-read", input:{path:"src/index.ts"}, content:[{type:"text",text:"not readable"}],isError:true});
+    await handlers.tool_result!({toolName:"write",toolCallId:"write-after",input:{path:"src/index.ts"},content:[{type:"text",text:"wrote"}]});
+    expect(handlers.context!({messages:[{role:"toolResult",toolName:"read",toolCallId:"failed-read",content:[{type:"text",text:"not readable"}]}]})).toBeUndefined();
+    await handlers.tool_result!({toolName:"read",toolCallId:"valid-read",input:{path:"src/index.ts"},content:[{type:"text",text:"ok"}]});
+    const appliedNoop = {
+      tool:"edit",status:{kind:"applied"},toolCallId:"edit-noop", evidenceRef:{inspectionId:"a".repeat(64),resourceIds:["b".repeat(64)]},
+      usedEvidence:["b".repeat(64)], changedResources:[], checks:{blocking:[],completed:[],advisory:[],skipped:[],timedOut:[]},diagnostics:[],
+    };
+    await handlers.tool_result!({toolName:"edit",toolCallId:"edit-noop",input:{path:"src/index.ts"},details:appliedNoop,content:[{type:"text",text:"no change"}]});
+    expect(handlers.context!({messages:[{role:"toolResult",toolName:"read",toolCallId:"valid-read",content:[{type:"text",text:"ok"}]}]})).toBeUndefined();
   });
 
   it("uses only applied Protocol v4 mutation lifecycle details for changed paths", () => {
