@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { LspCursorStore } from "../../../src/lsp/lsp-cursor-store.js";
 
 describe("LspCursorStore", () => {
@@ -10,6 +10,23 @@ describe("LspCursorStore", () => {
   it("round-trips a large offset", () => {
     const s = new LspCursorStore();
     expect(s.resolve(s.create(12345, { now: 1000 }), { now: 1000 })).toBe(12345);
+  });
+
+  it("does not reuse cursor IDs when Web Crypto is unavailable", () => {
+    vi.stubGlobal("crypto", undefined);
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      const s = new LspCursorStore();
+      const first = s.create(1, { now: 1000 });
+      const second = s.create(2, { now: 1000 });
+      expect(first).not.toBe(second);
+      expect(s.resolve(first, { now: 1000 })).toBe(1);
+      expect(s.resolve(second, { now: 1000 })).toBe(2);
+      expect(random).not.toHaveBeenCalled();
+    } finally {
+      random.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("returns null for unknown token", () => {

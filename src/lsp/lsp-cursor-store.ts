@@ -1,5 +1,7 @@
 /** Bounded opaque cursor store for truncated LSP list results. */
 
+import { randomFillSync } from "node:crypto";
+
 const MAX_ENTRIES = 256;
 const TTL_MS = 10 * 60 * 1000;
 
@@ -45,7 +47,7 @@ function randomId(): string {
   ) {
     globalThis.crypto.getRandomValues(bytes);
   } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    randomFillSync(bytes);
   }
   return toBase64Url(bytes);
 }
