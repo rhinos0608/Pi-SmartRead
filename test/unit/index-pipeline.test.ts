@@ -4,7 +4,16 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { GUARD_HINT_DEEP_SEARCH } from "../../src/runtime/bash-context-guard.js";
 import { setupExtension, type IndexHarness } from "./index-fixture.js";
-import { changedPathsFromDetails, __setBashMisuseHintDetectorForTests } from "../../src/extension-result-pipeline.js";
+import {
+  changedPathsFromDetails,
+  contextResourcesForResult,
+  __setBashMisuseHintDetectorForTests,
+  handleToolCall,
+  handleToolResult,
+} from "../../src/extension-result-pipeline.js";
+import { createActivationState, registerAdvisorySessionReset } from "../../src/extension-lifecycle.js";
+import { PROTOCOL_SCHEMA_VERSION, canonicalizeWorkspaceRoot } from "@rhinos0608/pi-workspace-protocol";
+import { detectBashMisuseHintWithId } from "../../src/runtime/bash-misuse-hint.js";
 
 let harness: IndexHarness;
 
@@ -33,6 +42,36 @@ describe("index extension result pipeline", () => {
     } finally {
       rmSync(child, { recursive: true, force: true });
     }
+  });
+
+  it("tracks actual returned search resources, not scope paths or empty matches", () => {
+    const root = canonicalizeWorkspaceRoot(process.cwd());
+    const path = resolve(root, "src/index.ts");
+    const envelope = {
+      schemaVersion: PROTOCOL_SCHEMA_VERSION, inspectionId: "a".repeat(64), sessionId: "b".repeat(64),
+      workspaceRoot: root, canonicalWorkspaceRoot: root, createdAt: new Date().toISOString(), mode: "query",
+      resources: [{resourceId: "c".repeat(64), canonicalPath: path, kind: "range", coverage: "search-match", allowedRanges:[{startLine:1,endLine:2}], fresh:false}],
+    };
+    const resources = contextResourcesForResult("grep", {path: "src"}, {workspaceEvidence: envelope}, root);
+    expect(resources).toHaveLength(1);
+    expect(resources[0]?.key).toContain("/src/index.ts");
+    expect(contextResourcesForResult("grep", {path: "src/index.ts"}, {workspaceEvidence:{...envelope,resources:[]}}, root)).toEqual([]);
+    expect(contextResourcesForResult("grep", {path: "src/index.ts"}, {}, root)).toEqual([]);
+    expect(contextResourcesForResult("grep", {path: "src/index.ts"}, {workspaceEvidence:{...envelope,canonicalWorkspaceRoot:resolve(root,"other")}}, root)).toEqual([]);
+  });
+
+  it("does not record errored reads or applied edits without changed resources as stale evidence", async () => {
+    const {handlers} = harness;
+    await handlers.tool_result!({toolName:"read", toolCallId:"failed-read", input:{path:"src/index.ts"}, content:[{type:"text",text:"not readable"}],isError:true});
+    await handlers.tool_result!({toolName:"write",toolCallId:"write-after",input:{path:"src/index.ts"},content:[{type:"text",text:"wrote"}]});
+    expect(handlers.context!({messages:[{role:"toolResult",toolName:"read",toolCallId:"failed-read",content:[{type:"text",text:"not readable"}]}]})).toBeUndefined();
+    await handlers.tool_result!({toolName:"read",toolCallId:"valid-read",input:{path:"src/index.ts"},content:[{type:"text",text:"ok"}]});
+    const appliedNoop = {
+      tool:"edit",status:{kind:"applied"},toolCallId:"edit-noop", evidenceRef:{inspectionId:"a".repeat(64),resourceIds:["b".repeat(64)]},
+      usedEvidence:["b".repeat(64)], changedResources:[], checks:{blocking:[],completed:[],advisory:[],skipped:[],timedOut:[]},diagnostics:[],
+    };
+    await handlers.tool_result!({toolName:"edit",toolCallId:"edit-noop",input:{path:"src/index.ts"},details:appliedNoop,content:[{type:"text",text:"no change"}]});
+    expect(handlers.context!({messages:[{role:"toolResult",toolName:"read",toolCallId:"valid-read",content:[{type:"text",text:"ok"}]}]})).toBeUndefined();
   });
 
   it("uses only applied Protocol v4 mutation lifecycle details for changed paths", () => {
@@ -87,13 +126,16 @@ describe("index extension result pipeline", () => {
       content: [{ type: "text", text: "edited" }],
     });
 
-    expect(result).toBeUndefined();
-    const context = handlers.context!({
-      messages: [
-        { role: "toolResult", toolCallId: "read-a", toolName: "read", content: [{ type: "text", text: "a" }] },
-        { role: "toolResult", toolCallId: "read-b", toolName: "read", content: [{ type: "text", text: "b" }] },
-      ],
-    });
+    expect(result.content[0].text).toBe("edited");
+    expect(result.content.slice(1).map((block: any) => block.text).join("\n")).toContain("STALE, not current evidence");
+    const historical = [
+      { role: "toolResult", toolCallId: "read-a", toolName: "read", content: [{ type: "text", text: "a" }] },
+      { role: "toolResult", toolCallId: "read-b", toolName: "read", content: [{ type: "text", text: "b" }] },
+    ];
+    const completeContext = [...historical, { role: "toolResult", ...result }];
+    expect(handlers.context!({ messages: completeContext })).toBeUndefined();
+    expect(completeContext.slice(0, 2)).toEqual(historical);
+    const context = handlers.context!({ messages: historical });
     expect(context.messages[0].content[0].text).toContain("Stale read context");
     expect(context.messages[1].content[0].text).toContain("Stale read context");
   });
@@ -196,6 +238,22 @@ describe("index extension result pipeline", () => {
     });
 
     expect(result.messages[0].content[0].text).toContain("Stale read context");
+  });
+
+  it("ties anchor-delta invalidation to its mutation result without a historical rewrite", async () => {
+    const { handlers } = harness;
+    const read = { role: "toolResult", toolCallId: "anchor-read", toolName: "read",
+      content: [{ type: "text", text: "old anchors" }] };
+    await handlers.tool_result!({ ...read, input: {path:"src/foo.ts"} });
+    const edit = await handlers.tool_result!({
+      toolName:"edit", toolCallId:"anchor-edit", input:{path:"src/foo.ts"},
+      details:{changedResources:[{canonicalPath:resolve(process.cwd(), "src/foo.ts")}],
+        anchorDelta:{summary:"changed", shifted:2, deleted:0, changed:1}},
+      content:[{type:"text",text:"changed file"}],
+    });
+    expect(edit.content.slice(1).map((block: any) => block.text).join("\n")).toContain("anchor-read");
+    expect(handlers.context!({messages:[read, {role:"toolResult", ...edit}]})).toBeUndefined();
+    expect(handlers.context!({messages:[read]}).messages[0].content[0].text).toContain("Stale read context");
   });
 
   it("uses changedResources.canonicalPath as authoritative mutation paths for multi-file edit (raw input, no top-level path)", async () => {
@@ -415,6 +473,23 @@ describe("index extension result pipeline", () => {
     }
   });
 
+  it("keeps reads after SmartEdit coverage rejection with an empty inspection ID", async () => {
+    const { handlers } = harness;
+    const input = { path: "dflash2.inc" };
+    const read = { role: "toolResult", toolName: "read", toolCallId: "read-inc", input,
+      content: [{ type: "text", text: "original" }] };
+    await handlers.tool_result!(read);
+    const edit = { toolName: "edit", toolCallId: "reject-inc", input, isError: false,
+      details: { tool: "edit", status: { kind: "rejected", reason: "coverage" },
+        evidenceRef: { inspectionId: "", resourceIds: ["b".repeat(64)] }, changedResources: [] },
+      content: [{ type: "text", text: "rejected: coverage" }] };
+    await handlers.tool_result!(edit);
+    expect(handlers.context!({ messages: [read] })).toBeUndefined();
+    await handlers.tool_result!({ ...edit, toolCallId: "apply-inc", details: {},
+      content: [{ type: "text", text: "edited" }] });
+    expect(handlers.context!({ messages: [read] }).messages[0].content[0].text).toContain("Stale read context");
+  });
+
   it("does not mark read context stale for rejected transfer lifecycle details", async () => {
     const { handlers } = harness;
 
@@ -444,11 +519,12 @@ describe("index extension result pipeline", () => {
 });
 
 describe("bash misuse hint footer", () => {
-  // Contract mirror: the real detector returns the fully formatted footer verbatim.
+  // Contract mirror: the real detector returns a stable semantic id plus the
+  // fully formatted footer verbatim.
   const STUB_HINT = "\n\n[SmartRead hint] prefer the read tool over cat for file reads.";
 
   beforeEach(() => {
-    __setBashMisuseHintDetectorForTests(() => STUB_HINT);
+    __setBashMisuseHintDetectorForTests(() => ({ id: "test.stub", text: STUB_HINT }));
   });
 
   afterEach(() => {
@@ -567,5 +643,230 @@ describe("bash misuse hint footer", () => {
       if (prev === undefined) delete process.env.PI_SMARTREAD_BASH_MISUSE_HINTS;
       else process.env.PI_SMARTREAD_BASH_MISUSE_HINTS = prev;
     }
+  });
+
+  it("dedupes one hint per category id per session", async () => {
+    const { handlers } = await setupExtension();
+    const first = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-dedup-1",
+      input: { command: "cat src/a.ts" },
+      content: [{ type: "text", text: "a" }],
+    });
+    expect(hintItems(first)).toHaveLength(1);
+    // Same category id from a different command: suppressed, output untouched.
+    const second = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-dedup-2",
+      input: { command: "cat src/b.ts" },
+      content: [{ type: "text", text: "b" }],
+    });
+    expect(second).toBeUndefined();
+  });
+
+  it("distinct category ids each fire once within the session", async () => {
+    __setBashMisuseHintDetectorForTests((command) => ({
+      id: command === "rg x" ? "cat-a" : "grep-b",
+      text: STUB_HINT,
+    }));
+    const { handlers } = await setupExtension();
+    const a = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-two-ids-1",
+      input: { command: "cat src/a.ts" },
+      content: [{ type: "text", text: "a" }],
+    });
+    expect(hintItems(a)).toHaveLength(1);
+    const b = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-two-ids-2",
+      input: { command: "rg x" },
+      content: [{ type: "text", text: "b" }],
+    });
+    expect(hintItems(b)).toHaveLength(1);
+    // Both ids exhausted now.
+    const c = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-two-ids-3",
+      input: { command: "cat src/c.ts" },
+      content: [{ type: "text", text: "c" }],
+    });
+    expect(c).toBeUndefined();
+  });
+
+  it("malformed detector results are ignored (fail closed)", async () => {
+    __setBashMisuseHintDetectorForTests(() => ({ id: 42, text: STUB_HINT } as never));
+    const { handlers } = await setupExtension();
+    const result = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-malformed",
+      input: { command: "cat src/a.ts" },
+      content: [{ type: "text", text: "a" }],
+    });
+    expect(result).toBeUndefined();
+  });
+
+  it("stdout containing the hint marker substring does not suppress the real hint", async () => {
+    const real = detectBashMisuseHintWithId("cat src/a.ts")!;
+    __setBashMisuseHintDetectorForTests(() => real);
+    const { handlers } = await setupExtension();
+    const result = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-contaminated",
+      input: { command: "cat notes.md" },
+      content: [{ type: "text", text: "# notes\n[SmartRead hint] this line is file content, not a SmartRead footer" }],
+    });
+    expect(result).toBeDefined();
+    expect(result.content[0].text).toContain("this line is file content");
+    expect(result.content[result.content.length - 1].text).toBe(real.text);
+  });
+
+  it("a genuine dedicated footer already in content still suppresses re-append", async () => {
+    // The id has not been shown yet, so only the exact-footer guard can suppress.
+    const real = detectBashMisuseHintWithId("rg foo")!;
+    __setBashMisuseHintDetectorForTests(() => real);
+    const { handlers } = await setupExtension();
+    const result = await handlers.tool_result!({
+      toolName: "bash",
+      toolCallId: "bash-real-footer",
+      input: { command: "rg foo src" },
+      content: [{ type: "text", text: real.text }],
+    });
+    expect(result).toBeUndefined();
+  });
+
+  it("grep low-result hint fires once per session", async () => {
+    const { handlers } = await setupExtension();
+    const grepEvent = (toolCallId: string) => ({
+      toolName: "grep",
+      toolCallId,
+      input: { pattern: "zzz" },
+      content: [{ type: "text", text: "No matches found" }],
+    });
+    const first = await handlers.tool_result!(grepEvent("grep-low-1"));
+    expect((first?.content ?? []).some((c: any) => typeof c.text === "string" && c.text.includes("[hint] Low result count"))).toBe(true);
+    const second = await handlers.tool_result!(grepEvent("grep-low-2"));
+    expect((second?.content ?? []).some((c: any) => typeof c.text === "string" && c.text.includes("[hint] Low result count"))).toBe(false);
+  });
+});
+
+describe("bash hint session budget through the real pipeline", () => {
+  // Drives the real lifecycle functions (registerAdvisorySessionReset) and the
+  // real result pipeline (handleToolResult) with a fake Pi host + session
+  // manager backed by an in-memory entry list.
+  const STUB = "\n\n[SmartRead hint] test footer for session-budget persistence.";
+
+  beforeEach(() => {
+    __setBashMisuseHintDetectorForTests(() => ({ id: "test.stub", text: STUB }));
+  });
+
+  afterEach(() => {
+    __setBashMisuseHintDetectorForTests(null);
+  });
+
+  function bashEvent(toolCallId: string, command = "cat src/a.ts") {
+    return {
+      toolName: "bash",
+      toolCallId,
+      input: { command },
+      content: [{ type: "text", text: "contents" }],
+    };
+  }
+
+  function fakePi(opts: { throwAppend?: boolean } = {}) {
+    const handlers: Record<string, (event: unknown, ctx?: unknown) => unknown> = {};
+    const entries: Array<Record<string, unknown>> = [];
+    const appended: Array<{ customType: string; data: unknown }> = [];
+    const pi = {
+      on: (event: string, handler: (event: unknown, ctx?: unknown) => unknown) => {
+        handlers[event] = handler;
+      },
+      appendEntry: (customType: string, data: unknown) => {
+        if (opts.throwAppend) throw new Error("session write failed");
+        appended.push({ customType, data });
+        entries.push({ type: "custom", customType, data });
+      },
+    };
+    return { pi, handlers, entries, appended };
+  }
+
+  function sessionCtx(entries: Array<Record<string, unknown>>, sessionId: string) {
+    return { sessionManager: { getSessionId: () => sessionId, getEntries: () => entries } };
+  }
+
+  it("persists the emitted id only when the hint was actually appended", async () => {
+    const { pi, handlers, appended, entries } = fakePi();
+    const state = createActivationState();
+    registerAdvisorySessionReset(pi as never, state);
+    handlers.session_start!({ reason: "startup" }, sessionCtx(entries, "sess-A"));
+
+    const first = await handleToolResult(state, bashEvent("pb-1"));
+    expect(first).toBeDefined();
+    expect(first.content[first.content.length - 1].text).toBe(STUB);
+    expect(appended).toEqual([
+      { customType: "smartread.hint-budget", data: { sessionId: "sess-A", hintId: "test.stub" } },
+    ]);
+
+    // Dedup suppresses the repeat: no second entry, output untouched.
+    const second = await handleToolResult(state, bashEvent("pb-2"));
+    expect(second).toBeUndefined();
+    expect(appended).toHaveLength(1);
+  });
+
+  it("same session id keeps its budget across reload/resume; new/fork ids get fresh budgets", async () => {
+    const { pi, handlers, entries } = fakePi();
+    const state = createActivationState();
+    registerAdvisorySessionReset(pi as never, state);
+    const ctxA = sessionCtx(entries, "sess-A");
+    handlers.session_start!({ reason: "startup" }, ctxA);
+    expect(await handleToolResult(state, bashEvent("pb-r1"))).toBeDefined();
+
+    // Reload of the SAME session id: budget retained, repeat suppressed.
+    handlers.session_start!({ reason: "reload" }, ctxA);
+    expect(await handleToolResult(state, bashEvent("pb-r2"))).toBeUndefined();
+
+    // New session id with the parent's entries copied in: fresh budget.
+    const ctxB = sessionCtx(entries, "sess-B");
+    handlers.session_start!({ reason: "new" }, ctxB);
+    expect(await handleToolResult(state, bashEvent("pb-n1"))).toBeDefined();
+
+    // Fork with copied entries (tagged sess-A/sess-B): distinct budget fires.
+    const ctxF = sessionCtx(entries, "sess-F");
+    handlers.session_start!({ reason: "fork" }, ctxF);
+    expect(await handleToolResult(state, bashEvent("pb-f1"))).toBeDefined();
+
+    // Switch back to sess-A: its original budget is retained.
+    handlers.session_start!({ reason: "resume" }, ctxA);
+    expect(await handleToolResult(state, bashEvent("pb-back"))).toBeUndefined();
+  });
+
+  it("throwing appendEntry fails open: hint still appended, output otherwise unchanged", async () => {
+    const { pi, handlers, entries } = fakePi({ throwAppend: true });
+    const state = createActivationState();
+    registerAdvisorySessionReset(pi as never, state);
+    handlers.session_start!({ reason: "startup" }, sessionCtx(entries, "sess-A"));
+    const result = await handleToolResult(state, bashEvent("pb-throw"));
+    expect(result).toBeDefined();
+    expect(result.content[result.content.length - 1].text).toBe(STUB);
+    // In-memory dedup still applies within the activation.
+    expect(await handleToolResult(state, bashEvent("pb-throw-2"))).toBeUndefined();
+  });
+
+  it("doom-loop diagnostic is preserved alongside hint dedup", async () => {
+    const { pi, handlers, entries } = fakePi();
+    const state = createActivationState();
+    registerAdvisorySessionReset(pi as never, state);
+    handlers.session_start!({ reason: "startup" }, sessionCtx(entries, "sess-D"));
+
+    let last: any;
+    for (let i = 1; i <= 3; i++) {
+      // Mirror the tool_call registration the host makes before execution.
+      handleToolCall(state, { toolName: "bash", toolCallId: `doom-${i}`, input: { command: "rg foo src" } });
+      last = await handleToolResult(state, bashEvent(`doom-${i}`, "rg foo src"));
+    }
+    // The hint fires only once (dedup), but the genuine doom warning still fires.
+    expect(last).toBeDefined();
+    expect(last.content[0].text).toContain("REPEATED-CALL WARNING");
+    expect(last.content.filter((c: any) => typeof c.text === "string" && c.text.includes("[SmartRead hint]")).length).toBe(0);
   });
 });

@@ -9,7 +9,8 @@ export default defineConfig({
     // Setup file for optional dependency checks
     setupFiles: [],
     // Legacy HTTP/BM25 mocks opt into the HTTP provider; local default is tested explicitly.
-    env: { PI_SMARTREAD_EMBEDDING_PROVIDER: "http" },
+    // Unit fixtures mock the server process directly. Broker tests opt in explicitly.
+    env: { PI_SMARTREAD_EMBEDDING_PROVIDER: "http", PI_LSP_SHARED: process.env.PI_LSP_SHARED ?? "0" },
     // Environment
     environment: "node",
     // Include test files

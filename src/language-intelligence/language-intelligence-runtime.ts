@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
-import { join, dirname, resolve, extname, delimiter, basename } from "node:path";
+import { join, dirname, resolve, relative, isAbsolute, extname, delimiter, basename } from "node:path";
 import { LANGUAGE_SERVER_CATALOG, type ServerDescriptor, getDescriptorsForLanguage } from "./language-server-catalog.js";
 import { loadConfig, isRootTrusted } from "./language-intelligence-config.js";
 import { isServerInstalled, getInstalledBinPath } from "./language-intelligence-installer.js";
@@ -93,7 +93,7 @@ const EXT_MAP = buildExtensionMap();
 
 export function detectLanguageId(filePath: string): string | null {
   const ext = extname(filePath).toLowerCase();
-  if (!ext) {
+  if (!ext || basename(filePath) === "CMakeLists.txt") {
     // also handle bare filenames via catalog filenames
     const base = basename(filePath);
     for (const desc of LANGUAGE_SERVER_CATALOG) {
@@ -101,6 +101,12 @@ export function detectLanguageId(filePath: string): string | null {
     }
     return null;
   }
+  // Include fragments are ambiguous outside C++ source trees.
+  if (/(?:^|\/)(?:cpp|cxx|engine\/metal)\/.*\.inc$/.test(filePath.toLowerCase().replaceAll("\\", "/"))) return "cpp";
+  if ([".cpp", ".cxx", ".cc", ".hpp", ".hh", ".hxx"].includes(ext)) return "cpp";
+  if ([".js", ".mjs", ".cjs"].includes(ext)) return "javascript";
+  if (ext === ".jsx") return "javascriptreact";
+  if (ext === ".tsx") return "typescriptreact";
   return EXT_MAP.get(ext) ?? null;
 }
 
@@ -133,6 +139,29 @@ export function detectProjectRoot(filePath: string, cwd: string): string {
   }
   const markers = allMarkersForLanguage(languageId);
   return detectRoot(filePath, cwd, markers);
+}
+
+/** Find the nearest language project marker without crossing the workspace boundary. */
+export function findProjectRootWithin(filePath: string, workspaceRoot: string): string | null {
+  const boundary = resolve(workspaceRoot);
+  let dir: string | null = dirname(resolve(filePath));
+  const language = detectLanguageId(filePath);
+  if (!language) return null;
+  const markers = allMarkersForLanguage(language);
+  while (dir) {
+    const relativeToBoundary = relative(boundary, dir);
+    if (relativeToBoundary === ".." || relativeToBoundary.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(relativeToBoundary)) {
+      return null;
+    }
+    if (markers.some((marker) => existsSync(join(dir!, marker)))) {
+      try { return realpathSync(dir); } catch { return dir; }
+    }
+    if (dir === boundary) return null;
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return null;
 }
 
 function allMarkersForLanguage(languageId: string): string[] {

@@ -10,10 +10,10 @@ function findCfg(cmd: string) {
 }
 
 describe("LSP catalog expansion", () => {
-  it("contains clangd with empty args", () => {
+  it("disables background indexing for clangd", () => {
     const cfg = findCfg("clangd");
     expect(cfg).toBeDefined();
-    expect(cfg!.args).toEqual([]);
+    expect(cfg!.args).toEqual(["--background-index=false"]);
     expect(cfg!.languageIds).toEqual(expect.arrayContaining(["c", "cpp"]));
   });
 

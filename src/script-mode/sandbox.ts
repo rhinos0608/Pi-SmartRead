@@ -24,6 +24,7 @@ import {
     type QuickJSContext,
     type QuickJSHandle,
     type QuickJSRuntime,
+    type QuickJSDeferredPromise,
 } from "quickjs-emscripten";
 
 type GuestPromiseResult = Awaited<ReturnType<QuickJSContext["resolvePromise"]>>;
@@ -69,7 +70,10 @@ function loadQuickJS(): ReturnType<typeof getQuickJS> {
 interface InjectCtx {
     readonly vm: QuickJSContext;
     readonly runtime: QuickJSRuntime;
+    readonly signal: AbortSignal;
     readonly evidences: WorkspaceEvidenceEnvelope[];
+    readonly pending: Set<QuickJSDeferredPromise>;
+    closed: boolean;
 }
 
 /** Plain-JSON → guest handle. Consumed by `deferred.resolve` (spike pattern). */
@@ -168,39 +172,56 @@ function classifySyncError(text: string): ScriptErrorKind {
 }
 
 function pumpJobs(ctx: InjectCtx): void {
+    if (ctx.closed || ctx.signal.aborted) return;
     try {
-        ctx.runtime.executePendingJobs();
+        const jobs = ctx.runtime.executePendingJobs();
+        jobs.error?.dispose();
     } catch {
         /* pump errors must not fail the run */
     }
+}
+
+/** QuickJS resolve/reject borrow their value handles; the bridge owns disposal. */
+function settleHostValue(
+    ctx: InjectCtx,
+    deferred: QuickJSDeferredPromise,
+    value: unknown,
+    reject = false,
+): void {
+    // A host may settle immediately after the run is aborted. Do not resume
+    // a guest suspension or dispatch follow-up operations; leave the pending
+    // promise for the existing finally/disposal path. Completed evidence has
+    // already been collected by the bridge.
+    if (ctx.closed || ctx.signal.aborted || !ctx.pending.delete(deferred)) return;
+    let handle: QuickJSHandle | undefined;
+    try {
+        handle = toGuestHandle(ctx.vm, value);
+        if (reject) deferred.reject(handle);
+        else deferred.resolve(handle);
+    } catch {
+        // Release the unresolved callback pair too, if conversion or settlement failed.
+        deferred.dispose();
+    } finally {
+        handle?.dispose();
+    }
+    pumpJobs(ctx);
 }
 
 function makeHostFn(ctx: InjectCtx, name: string, fn: HostFn): QuickJSHandle {
     const { vm } = ctx;
     return vm.newFunction(name, (...argHandles) => {
         const deferred = vm.newPromise();
+        ctx.pending.add(deferred);
+        if (ctx.signal.aborted) return deferred.handle;
         const jsArgs = dumpGuestArgs(vm, argHandles);
         fn(...jsArgs).then(
             ({ value, evidence }) => {
-                try {
-                    if (evidence) ctx.evidences.push(evidence);
-                    deferred.resolve(toGuestHandle(vm, value));
-                } catch {
-                    try {
-                        deferred.resolve(vm.newString("(unserializable result)"));
-                    } catch {
-                        /* interpreter gone; finally still disposes */
-                    }
-                }
-                deferred.settled.then(() => pumpJobs(ctx)).catch(() => {});
+                if (ctx.closed) return;
+                if (evidence) ctx.evidences.push(evidence);
+                settleHostValue(ctx, deferred, value);
             },
             (err) => {
-                try {
-                    deferred.reject(vm.newString(String((err as Error | null)?.message ?? err)));
-                } catch {
-                    /* interpreter gone; finally still disposes */
-                }
-                deferred.settled.then(() => pumpJobs(ctx)).catch(() => {});
+                settleHostValue(ctx, deferred, String((err as Error | null)?.message ?? err), true);
             },
         );
         return deferred.handle;
@@ -293,7 +314,7 @@ function prepareGuest(ctx: InjectCtx, host: ScriptHostApi, script: string): Prep
     }
     const native = ctx.vm.resolvePromise(r.value);
     r.value.dispose();
-    ctx.runtime.executePendingJobs();
+    pumpJobs(ctx);
     return { ok: true, native };
 }
 
@@ -386,7 +407,7 @@ export async function runInSandbox(opts: SandboxRunOptions): Promise<SandboxOutc
         shouldInterruptAfterDeadline(Date.now() + (opts.interruptDeadlineMs ?? opts.timeoutMs)),
     );
     const vm = runtime.newContext();
-    const ctx: InjectCtx = { vm, runtime, evidences: [] };
+    const ctx: InjectCtx = { vm, runtime, signal: opts.signal, evidences: [], pending: new Set(), closed: false };
     let clearFailsafe: (() => void) | undefined;
     try {
         const prepared = prepareGuest(ctx, opts.host, opts.script);
@@ -403,11 +424,12 @@ export async function runInSandbox(opts: SandboxRunOptions): Promise<SandboxOutc
         return outcomeFromSettled(ctx, opts.signal, settled);
     } finally {
         clearFailsafe?.();
-        try {
-            runtime.executePendingJobs();
-        } catch {
-            /* best-effort flush before dispose */
-        }
+        // Dispose unresolved host callbacks before freeing the VM. Late host
+        // results may still arrive after cancellation or an unawaited call;
+        // they must never touch an already-disposed context.
+        ctx.closed = true;
+        for (const deferred of ctx.pending) deferred.dispose();
+        ctx.pending.clear();
         try {
             vm.dispose();
         } catch {

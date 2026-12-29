@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 
@@ -120,6 +122,13 @@ async function encodeLocal(path: string, revision: string, texts: string[], maxL
     const queue = globalCache[QUEUE] ??= { tail: Promise.resolve() };
     const task = queue.tail.catch(() => undefined).then(async () => {
       signal?.throwIfAborted();
+      // Optional per-user pool for the installed default q8 model only.
+      const poolFile = resolve(homedir(), ".pi/local-embeddings/pool-v1/worker.mjs");
+      if (path === GEMMA2_PATH && revision === GEMMA2_REVISION && revision === "daa72c51243991dfcaf9f9137d2c573d8f7790c0"
+          && process.env.PI_EMBED_POOL !== "0" && existsSync(poolFile)) {
+        const pool = await import(pathToFileURL(poolFile).href);
+        return pool.encode(batch, maxLength, signal) as Promise<Float32Array[]>;
+      }
       return (await getWorker(path, revision)).encode(batch, maxLength);
     });
     queue.tail = task;

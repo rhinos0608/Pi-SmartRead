@@ -182,10 +182,13 @@ export async function extractCoCommitPairs(gitRoot: string, limit = DEFAULT_COCO
     }
   }
   if (current.size > 0) commits.push([...current]);
-  if (commits.length === 0) return [];
+  // Bulk imports and mechanical rewrites provide little coupling signal.
+  // Bound quadratic expansion before allocating pair keys or sorting.
+  const focused = commits.filter(files => files.length <= 64);
+  if (focused.length === 0) return [];
 
   const counts = new Map<string, { fromPath: string; toPath: string; count: number }>();
-  for (const files of commits) {
+  for (const files of focused) {
     const sorted = [...files].sort();
     for (let i = 0; i < sorted.length; i++) {
       for (let j = i + 1; j < sorted.length; j++) {
@@ -202,7 +205,7 @@ export async function extractCoCommitPairs(gitRoot: string, limit = DEFAULT_COCO
   return [...counts.values()]
     .map((pair) => ({
       ...pair,
-      correlation: pair.count / commits.length,
+      correlation: pair.count / focused.length,
     }))
     .filter((pair) => pair.count >= MIN_COCOMMIT_COUNT && pair.correlation >= MIN_COCOMMIT_CORRELATION)
     .sort((a, b) => b.correlation - a.correlation || b.count - a.count || a.fromPath.localeCompare(b.fromPath))

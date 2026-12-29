@@ -12,6 +12,12 @@ import { resolveEditMode, type EditMode } from "@rhinos0608/pi-workspace-protoco
 import { resetContextHygieneTracker } from "./runtime/context-hygiene.js";
 import { createDoomLoopState } from "./runtime/doom-loop.js";
 import { resolveBashContextGuardConfig } from "./runtime/bash-context-guard.js";
+import { createHintDeduper, type HintDeduper } from "./runtime/hint-dedup.js";
+import {
+  collectPersistedHintIds,
+  createSessionHintPersister,
+  resolveSessionId,
+} from "./runtime/hint-session-budget.js";
 import { loadExperimentalConfig, resolveBashMisuseHintsEnabled } from "./config.js";
 import { invalidateFsScanCache } from "./workspace/fs-scan-cache.js";
 import { startWatching } from "./runtime/file-watcher.js";
@@ -33,6 +39,12 @@ export interface ActivationState {
   doomLoopState: ReturnType<typeof createDoomLoopState>;
   bashContextGuardConfig: ReturnType<typeof resolveBashContextGuardConfig>;
   bashMisuseHintsEnabled: boolean;
+  /** Session-scoped advisory-hint dedup; reset on session start/shutdown. */
+  hintDedup: HintDeduper;
+  /** Current Pi session id for hint-budget persistence; null when unavailable. */
+  hintSessionId: string | null;
+  /** Persists emitted hint ids into native session entries; fail-open, null when unavailable. */
+  hintBudgetPersist: ((hintId: string) => void) | null;
   watchState: { stop: (() => void) | undefined };
   freshGraphGetter: (root?: string) => Promise<ContextGraph>;
   languageIntelligenceDispose: (() => void) | null;
@@ -57,6 +69,9 @@ export function createActivationState(): ActivationState {
     doomLoopState: createDoomLoopState(),
     bashContextGuardConfig: resolveBashContextGuardConfig(),
     bashMisuseHintsEnabled: resolveBashMisuseHintsEnabled(loadExperimentalConfig()),
+    hintDedup: createHintDeduper(),
+    hintSessionId: null,
+    hintBudgetPersist: null,
     watchState: { stop: undefined },
     // WP-5: single lazy ContextGraph getter so a graph-dependent call never
     // receives an unbuilt graph. Invalidation is revision-based inside
@@ -123,12 +138,40 @@ export function startFileWatcher(state: ActivationState, cwd = process.cwd()): v
   }
 }
 
+/**
+ * Bind advisory hint state to the Pi SESSION ID on session_start.
+ *
+ * The deduper resets, then hydrates hint ids persisted in native custom
+ * session entries tagged with the CURRENT session id. Consequences:
+ *  - reload/resume of the same session id retains its original budget
+ *    (even across process restarts, because entries persist in the session file);
+ *  - a new session id gets a fresh budget;
+ *  - a fork gets a distinct budget even when parent entries were copied,
+ *    since copied entries carry the parent's id and never match.
+ * Fail-open: hosts without a session manager (tests, RPC) stay in-memory only.
+ */
+export function registerAdvisorySessionReset(pi: ExtensionAPI, state: ActivationState): void {
+  pi.on("session_start", (_event, ctx) => {
+    state.hintDedup.reset();
+    const sessionManager = (ctx as { sessionManager?: unknown } | undefined)?.sessionManager;
+    const sessionId = resolveSessionId(sessionManager);
+    state.hintSessionId = sessionId;
+    state.hintBudgetPersist = sessionId ? createSessionHintPersister(pi, sessionId) : null;
+    if (sessionId) {
+      state.hintDedup.hydrate(collectPersistedHintIds(sessionManager, sessionId));
+    }
+  });
+}
+
 /** Language servers and the von sidecar are long-lived; stop them on session_shutdown. */
 export function registerShutdownHandler(
   pi: ExtensionAPI,
   state: ActivationState,
 ): void {
   pi.on("session_shutdown", async () => {
+    state.hintDedup.reset();
+    state.hintSessionId = null;
+    state.hintBudgetPersist = null;
     try {
       state.languageIntelligenceDispose?.();
     } catch {

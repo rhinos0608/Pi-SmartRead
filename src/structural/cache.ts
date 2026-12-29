@@ -216,7 +216,7 @@ export class TagsCache {
             Array.isArray(entry.tags)
           ) {
             // Promote to memory cache
-            this.memoryCache.set(fname, entry);
+            this.remember(fname, entry);
             return entry.tags;
           }
           // Malformed entry — treat as miss
@@ -246,7 +246,7 @@ export class TagsCache {
     if (mtime === null) return;
 
     const entry: CacheEntry = { mtime, queryMtime: queryMtime ?? null, tags };
-    this.memoryCache.set(fname, entry);
+    this.remember(fname, entry);
 
     if (this.useFilePersistence) {
       try {
@@ -257,6 +257,10 @@ export class TagsCache {
       }
     }
 
+  }
+
+  private remember(fname: string, entry: CacheEntry): void {
+    this.memoryCache.set(fname, entry);
     // Evict oldest entries when memory cache exceeds hard cap
     if (this.memoryCache.size > this.maxMemoryEntries) {
       const toEvict = this.memoryCache.size - this.maxMemoryEntries;
@@ -353,7 +357,7 @@ export class TagsCache {
             entry.mtime === mtime &&
             Array.isArray(entry.tags)
           ) {
-            this.memoryCache.set(fname, entry);
+            this.remember(fname, entry);
           }
         } catch {
           // skip corrupted entries during warm

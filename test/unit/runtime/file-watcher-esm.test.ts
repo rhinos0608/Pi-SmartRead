@@ -9,7 +9,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { spawn } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -77,7 +77,9 @@ describe("file-watcher real ESM chokidar load", () => {
     mkdirSync(chokidarDir, { recursive: true });
     mkdirSync(watchedRoot, { recursive: true });
     writeFileSync(join(fixtureRoot, "package.json"), JSON.stringify({ type: "module" }));
+    cpSync(join(ROOT, "node_modules/ignore"), join(fixtureRoot, "node_modules/ignore"), { recursive: true, dereference: true });
     copyFileSync(join(ROOT, "src/runtime/file-watcher.ts"), join(sourceDir, "file-watcher.ts"));
+    copyFileSync(join(ROOT, "src/runtime/shared-watch.ts"), join(sourceDir, "shared-watch.ts"));
     writeFileSync(
       join(chokidarDir, "package.json"),
       JSON.stringify({ name: "chokidar", version: "0.0.0", main: "index.cjs" }),

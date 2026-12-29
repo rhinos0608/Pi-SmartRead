@@ -1,4 +1,10 @@
-/** Pure bash-misuse classifier. No I/O, no exec, no file reads. */
+/**
+ * Pure bash-misuse classifier. No I/O, no exec, no file reads.
+ *
+ * Each detection carries a stable semantic category id (never rendered text)
+ * so the result pipeline can dedupe advisories to one per category per Pi
+ * session via HintDeduper.
+ */
 
 const MAX_COMMAND_LENGTH = 4000;
 
@@ -29,6 +35,39 @@ const GIT_WRITE_OK = new Set([
   "stash",
 ]);
 const FILE_READERS = new Set(["cat", "head", "tail"]);
+/**
+ * Commands whose stdout is live/remote output rather than repo file content.
+ * A search binary fed by one of these is filtering command output, not
+ * searching the workspace, so the search/read advice would be a false hint.
+ */
+const OUTPUT_PRODUCERS = new Set([
+  "gh", "glab", "docker", "kubectl", "curl", "wget", "ssh",
+  "jq", "echo", "printf", "sort", "uniq", "cut", "awk", "sed",
+  "node", "python", "python3", "tar",
+  // Process/table output and piped stdin readers filter command output;
+  // a search fed by one of these is not a workspace search.
+  "ps", "ls", "cat", "head", "tail",
+]);
+
+/** Stable semantic hint category ids for session-scoped dedup. */
+export const BASH_HINT_IDS = {
+  grepSearch: "bash.grep-search",
+  semanticSymbol: "bash.semantic-symbol",
+  fileRead: "bash.file-read",
+  linePrintSed: "bash.line-print-sed",
+  linePrintAwk: "bash.line-print-awk",
+  fileFind: "bash.file-find",
+  dirScan: "bash.dir-scan",
+  scriptChase: "bash.script-chase",
+  pythonScan: "bash.python-scan",
+} as const;
+
+export interface BashMisuseHint {
+  /** Stable semantic category id; safe dedup key. Never derived from rendered text. */
+  id: string;
+  /** Fully formatted "\n\n[SmartRead hint] …" footer, appended verbatim. */
+  text: string;
+}
 
 interface Segment {
   argv: string[];
@@ -246,14 +285,68 @@ function stripWrapper(argv: string[]): string[] | null {
   return tokens;
 }
 
-function findHint(args: string[]): string {
+function findHint(args: string[], shellName = "find"): string {
   const nameIdx = args.indexOf("-name");
   const candidate = nameIdx >= 0 ? args[nameIdx + 1] : undefined;
   const call = candidate !== undefined && /^[A-Za-z0-9_.*?!\-[\]{}!/]+$/.test(candidate) && candidate.length <= 60
     ? `find({ pattern: "${candidate}" })`
     : `find({ pattern: "*.ts" })`;
-  return `\n\n[SmartRead hint] Use ${call} instead of shell find. find locates files and directories by glob, name fragment, or natural-language description; use grep for line-level content search.`;
+  return `\n\n[SmartRead hint] Use ${call} instead of shell ${shellName}. find locates files and directories by glob, name fragment, or natural-language description; use grep for line-level content search.`;
 }
+
+/**
+ * Transient output targets: log files and /tmp paths carry command/log
+ * output, not repo content, so read-tool advice on them would be noise.
+ */
+function isTransientOutputTarget(file: string): boolean {
+  if (basename(file).endsWith(".log")) return true;
+  const normalized = file.replace(/\\/g, "/");
+  return normalized === "/tmp" || normalized.startsWith("/tmp/") || normalized.startsWith("tmp/");
+}
+
+const HINT_FOOTER_PREFIX = "\n\n[SmartRead hint] ";
+
+/** Dedicated footer terminators; must track every hint template in this file. */
+const HINT_FOOTER_SUFFIXES: readonly string[] = [
+  "hierarchy, or diagnostics.", // grepHint
+  "does not accept path.", // semanticSymbolHint
+  "line-level content search.", // findHint
+  "in one call.", // scriptChase
+  "file scans.", // pythonScan
+  "shell file printing.", // fileRead
+  "sed -n line printing.", // linePrintSed
+  "awk line printing.", // linePrintAwk
+  "exhaustive listing is needed.", // dirScan
+];
+
+/**
+ * True only for the exact dedicated hint footers this module emits.
+ * Arbitrary stdout that merely contains the "[SmartRead hint]" substring
+ * (e.g. a file being displayed) is NOT a trusted already-hinted marker.
+ */
+export function isBashMisuseHintFooter(text: string): boolean {
+  if (typeof text !== "string") return false;
+  if (!text.startsWith(HINT_FOOTER_PREFIX)) return false;
+  return HINT_FOOTER_SUFFIXES.some((suffix) => text.endsWith(suffix));
+}
+function prevSegmentOf(parsed: Segment[], seg: Segment): Segment | undefined {
+  const idx = parsed.indexOf(seg);
+  return idx > 0 ? parsed[idx - 1] : undefined;
+}
+
+/**
+ * True when a piped search segment is filtering command output (test runners,
+ * remote/CLI producers, or `git diff|show|log`-style output) instead of
+ * searching workspace content. `git grep` stays a real search.
+ */
+function isExemptSearchProducer(prev: Segment | undefined): boolean {
+  if (!prev || prev.argv.length === 0) return false;
+  const exe = basename(prev.argv[0]!);
+  if (TEST_RUNNERS.has(exe) || OUTPUT_PRODUCERS.has(exe)) return true;
+  if (exe === "git") return prev.argv[1] !== "grep";
+  return false;
+}
+
 function firstPattern(argv: string[]): string | undefined {
   for (const token of argv.slice(1)) {
     if (token.startsWith("-")) continue;
@@ -267,11 +360,29 @@ function isDeclPattern(pattern: string): boolean {
     /^[A-Z][A-Za-z]*[a-z][A-Za-z0-9_]*$/.test(pattern);
 }
 
+/** Backward-compatible text-only surface: fully formatted footer or null. */
 export function detectBashMisuseHint(
   command: string,
   exitCode?: number,
   _output?: string,
 ): string | null {
+  return classifyBashMisuse(command, exitCode, _output)?.text ?? null;
+}
+
+/** Id-carrying surface used by the result pipeline for session-scoped dedup. */
+export function detectBashMisuseHintWithId(
+  command: string,
+  exitCode?: number,
+  _output?: string,
+): BashMisuseHint | null {
+  return classifyBashMisuse(command, exitCode, _output);
+}
+
+function classifyBashMisuse(
+  command: string,
+  exitCode?: number,
+  _output?: string,
+): BashMisuseHint | null {
   void _output;
   if (exitCode === 126 || exitCode === 127) return null;
   if (command.length > MAX_COMMAND_LENGTH) return null;
@@ -313,10 +424,11 @@ export function detectBashMisuseHint(
     if (exe === "git" && seg.argv[1] === "log" && seg.argv.includes("-S")) continue;
     if (TEST_RUNNERS.has(exe)) continue;
     if (exe === "git" && seg.argv[1] !== undefined && GIT_WRITE_OK.has(seg.argv[1]!)) continue;
-    // grep filtering allowlisted-command stdout: `runner … | grep …` → drop grep.
-    if (SEARCH_BINARIES.has(exe) && seg.pipeFromPrev) {
-      const prev = parsed[parsed.indexOf(seg) - 1];
-      if (prev && TEST_RUNNERS.has(basename(prev.argv[0]!))) continue;
+    // Drop search segments that filter command stdout (`runner … | grep …`,
+    // `gh … | grep …`, `git diff … | grep …`): that is output filtering, not
+    // workspace search, so the search advice would be a false hint.
+    if (SEARCH_BINARIES.has(exe) && seg.pipeFromPrev && isExemptSearchProducer(prevSegmentOf(parsed, seg))) {
+      continue;
     }
     live.push(seg);
   }
@@ -349,7 +461,10 @@ export function detectBashMisuseHint(
     }
     const allChained = live.slice(1).every((s) => s.pipeFromPrev || s.chainedToPrev);
     if (allChained && discoveryCount >= 1 && consumerCount >= 2) {
-      return `\n\n[SmartRead hint] Chain feeds discovered paths into further searches. Use inspect({ mode: "script", script: "..." }) for the dependent chase in one call.`;
+      return {
+        id: BASH_HINT_IDS.scriptChase,
+        text: `\n\n[SmartRead hint] Chain feeds discovered paths into further searches. Use inspect({ mode: "script", script: "..." }) for the dependent chase in one call.`,
+      };
     }
   }
 
@@ -361,7 +476,7 @@ export function detectBashMisuseHint(
       const args = seg.argv.slice(1);
       const execIdx = args.indexOf("-exec");
       if (execIdx >= 0 && args.slice(execIdx).some((t) => SEARCH_BINARIES.has(basename(t)))) {
-        return grepHint(undefined);
+        return { id: BASH_HINT_IDS.grepSearch, text: grepHint(undefined) };
       }
       const next = live[idx + 1];
       if (
@@ -370,7 +485,7 @@ export function detectBashMisuseHint(
         basename(next.argv[0]!) === "xargs" &&
         next.argv.slice(1).some((t) => SEARCH_BINARIES.has(basename(t)))
       ) {
-        return grepHint(undefined);
+        return { id: BASH_HINT_IDS.grepSearch, text: grepHint(undefined) };
       }
     }
   }
@@ -382,64 +497,92 @@ export function detectBashMisuseHint(
     if (exe === "git" && seg.argv[1] === "grep") {
       const pattern = firstPattern(["git", ...args.slice(1)]);
       if (pattern !== undefined && isDeclPattern(pattern)) {
-        return semanticSymbolHint();
+        return { id: BASH_HINT_IDS.semanticSymbol, text: semanticSymbolHint() };
       }
-      return grepHint(pattern);
+      return { id: BASH_HINT_IDS.grepSearch, text: grepHint(pattern) };
     }
 
     if (SEARCH_BINARIES.has(exe)) {
       const pattern = firstPattern(seg.argv);
       if (pattern !== undefined && isDeclPattern(pattern)) {
-        return semanticSymbolHint();
+        return { id: BASH_HINT_IDS.semanticSymbol, text: semanticSymbolHint() };
       }
-      return grepHint(pattern);
+      return { id: BASH_HINT_IDS.grepSearch, text: grepHint(pattern) };
     }
 
     if ((exe === "python" || exe === "python3") && args.includes("-c")) {
       const code = args.join(" ");
+      // python -c file edits/writes are not scans; the read-side advice would be wrong.
+      const isWriteCode =
+        code.includes(".write(") ||
+        /\.write_text\s*\(/.test(code) ||
+        /open\([^)]*,\s*['"][wax]/.test(code);
       if (
-        code.includes("open(") ||
-        code.includes("ast.parse") ||
-        code.includes("rglob") ||
-        (code.includes("pathlib") && code.includes("re")) ||
-        (code.includes("os.walk"))
+        !isWriteCode &&
+        (code.includes("open(") ||
+          code.includes("ast.parse") ||
+          code.includes("rglob") ||
+          (code.includes("pathlib") && code.includes("re")) ||
+          (code.includes("os.walk")))
       ) {
-        return `\n\n[SmartRead hint] Use grep({ pattern: "symbol" }) or inspect({ mode: "file", path: "..." }) instead of python -c file scans.`;
+        return {
+          id: BASH_HINT_IDS.pythonScan,
+          text: `\n\n[SmartRead hint] Use grep({ pattern: "symbol" }) or inspect({ mode: "file", path: "..." }) instead of python -c file scans.`,
+        };
       }
       continue;
     }
 
     if (FILE_READERS.has(exe) && args.length > 0) {
+      // Piped stdin is command output, not a file read (`cmd | head`,
+      // `git diff | tail`); only direct reads get the read-tool advice.
+      if (seg.pipeFromPrev) continue;
+      // `tail -f` follows live output; it is not a file read.
+      if (exe === "tail" && (args.includes("-f") || args.includes("--follow"))) continue;
       const file = [...args].reverse().find((t) => !t.startsWith("-"));
       if (file !== undefined) {
-        return `\n\n[SmartRead hint] Use read({ path: ${formatReadPath(file)} }) instead of shell file printing.`;
+        // Log/tmp targets carry output, not repo content.
+        if (isTransientOutputTarget(file)) continue;
+        return { id: BASH_HINT_IDS.fileRead, text: `\n\n[SmartRead hint] Use read({ path: ${formatReadPath(file)} }) instead of shell file printing.` };
       }
       continue;
     }
     if (exe === "sed" && args.includes("-n")) {
+      // `cmd | sed -n …` filters command output; only file-targeted sed -n is a read.
+      if (seg.pipeFromPrev) continue;
+      // `sed -n 's/x/y/p'` is a substitution program, not line-range printing.
+      if (args.some((t) => t.startsWith("s/"))) continue;
       const file = args[args.length - 1]!;
       if (!file.startsWith("-")) {
-        return `\n\n[SmartRead hint] Use read({ path: ${formatReadPath(file)}, offset: 1, limit: 50 }) instead of sed -n line printing.`;
+        return { id: BASH_HINT_IDS.linePrintSed, text: `\n\n[SmartRead hint] Use read({ path: ${formatReadPath(file)}, offset: 1, limit: 50 }) instead of sed -n line printing.` };
       }
-      return `\n\n[SmartRead hint] Use read({ path: "file", offset: 1, limit: 50 }) instead of sed -n line printing.`;
+      return { id: BASH_HINT_IDS.linePrintSed, text: `\n\n[SmartRead hint] Use read({ path: "file", offset: 1, limit: 50 }) instead of sed -n line printing.` };
     }
     if (exe === "awk" && /print/.test(args.join(" "))) {
+      if (seg.pipeFromPrev) continue;
+      // Accumulation (`sum += $1`) is aggregation over input, not line printing.
+      if (args.join(" ").includes("+=")) continue;
       const file = [...args].reverse().find((t) => !t.startsWith("-") && t !== "print" && !t.includes("{"));
       if (file !== undefined) {
-        return `\n\n[SmartRead hint] Use read({ path: ${formatReadPath(file)} }) instead of awk line printing.`;
+        return { id: BASH_HINT_IDS.linePrintAwk, text: `\n\n[SmartRead hint] Use read({ path: ${formatReadPath(file)} }) instead of awk line printing.` };
       }
-      return `\n\n[SmartRead hint] Use read({ path: "file" }) instead of awk line printing.`;
+      return { id: BASH_HINT_IDS.linePrintAwk, text: `\n\n[SmartRead hint] Use read({ path: "file" }) instead of awk line printing.` };
     }
 
-    if (exe === "find" && (args.includes("-name") || args.includes("-type"))) {
-      return findHint(args);
+    if ((exe === "fd" || exe === "fdfind") && args.length > 0) {
+      return { id: BASH_HINT_IDS.fileFind, text: findHint(args, "fd") };
+    }
+
+    if (exe === "find" && !args.includes("-delete") && (args.includes("-name") || args.includes("-type"))) {
+      return { id: BASH_HINT_IDS.fileFind, text: findHint(args) };
     }
 
     if (
-      (exe === "ls" && (args.includes("-R") || args.includes("-r"))) ||
+      // `-r` on ls is reverse sort, not recursion; only -R/--recursive scan.
+      (exe === "ls" && (args.includes("-R") || args.includes("--recursive"))) ||
       (exe === "tree")
     ) {
-      return `\n\n[SmartRead hint] Use inspect({ mode: "directory", path: "." }) for repo scans. Shell listing is fine when an exhaustive listing is needed.`;
+      return { id: BASH_HINT_IDS.dirScan, text: `\n\n[SmartRead hint] Use inspect({ mode: "directory", path: "." }) for repo scans. Shell listing is fine when an exhaustive listing is needed.` };
     }
   }
 

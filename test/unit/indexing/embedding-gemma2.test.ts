@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { validateEmbeddingConfig } from "../../../src/config.js";
 import { GEMMA2_ENDPOINT, GEMMA2_MODEL } from "../../../src/indexing/embedding-gemma2.js";
 import { fetchEmbeddings } from "../../../src/indexing/embedding.js";
@@ -29,7 +29,8 @@ it.runIf(process.env.RUN_GEMMA2_TESTS === "1")("runs real local semantic retriev
     expect(dense.vectors).toHaveLength(2);
     expect(dense.vectors[0]).toHaveLength(768);
     expect(Math.hypot(...dense.vectors[0]!)).toBeCloseTo(1, 5);
-    expect(store[symbol].size).toBe(1);
+    const pooled = process.env.PI_EMBED_POOL !== "0" && existsSync(join(homedir(), ".pi/local-embeddings/pool-v1/worker.mjs"));
+    expect(store[symbol]?.size ?? 0).toBe(pooled ? 0 : 1);
     const result = await runSemanticChannel("check whether login credentials are valid", root, [good, bad], 2, undefined, {cwd: root} as any);
     expect(result.candidates[0]?.file).toBe("auth.ts");
     expect(result.candidates[0]?.snippet).toContain("semantic=");

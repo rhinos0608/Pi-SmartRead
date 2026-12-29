@@ -11,7 +11,7 @@
  * - all advisory fallbacks are best-effort and never block the result
  */
 import { relative, resolve as pathResolve } from "node:path";
-import { detectBashMisuseHint } from "./runtime/bash-misuse-hint.js";
+import { detectBashMisuseHintWithId, isBashMisuseHintFooter } from "./runtime/bash-misuse-hint.js";
 import { canonicalPathOrFallback } from "./canonical-path.js";
 import { coerceText } from "./utils.js";
 import {
@@ -23,7 +23,7 @@ import {
   type ContextHygieneMetadata,
   type ContextHygieneResource,
 } from "./runtime/context-hygiene.js";
-import { applyContextHygieneStaleContext } from "./runtime/context-application.js";
+import { appendContextHygieneInvalidationNotices, applyContextHygieneStaleContext } from "./runtime/context-application.js";
 import {
   consumeDoomLoopWarning,
   formatDoomLoopMessage,
@@ -39,6 +39,7 @@ import { invalidateFsScanCache } from "./workspace/fs-scan-cache.js";
 import {
   canonicalizeWorkspaceRoot,
   validateMutationDetails,
+  validateInspectionEnvelope,
   type MutationDetails,
 } from "@rhinos0608/pi-workspace-protocol";
 import { getLSPBridge } from "./lsp/lsp-bridge.js";
@@ -69,6 +70,27 @@ export function resourcesForTool(
   if (typeof input.filePath === "string") return [buildFileResource(canonicalResourcePath(input.filePath, workspaceRoot))];
   if (typeof input.relative_path === "string") return [buildFileResource(canonicalResourcePath(input.relative_path, workspaceRoot))];
   return [];
+}
+
+/** Search scope is not proof that a file was returned. Prefer the actual
+ * rendered resource envelope and ignore empty, errored or foreign results. */
+export function contextResourcesForResult(
+  toolName: string,
+  input: Record<string, unknown>,
+  details: Record<string, unknown>,
+  workspaceRoot: string,
+): ContextHygieneResource[] {
+  if (["read", "read_files", "grep", "search", "symbol", "repo_map"].includes(toolName)) {
+    if (details.workspaceEvidence !== undefined) {
+      const parsed = validateInspectionEnvelope(details.workspaceEvidence);
+      if (!parsed.ok || parsed.value.canonicalWorkspaceRoot !== canonicalizeWorkspaceRoot(workspaceRoot)) return [];
+      return parsed.value.resources.filter(r => r.coverage !== "metadata-only")
+        .map(r => buildFileResource(canonicalResourcePath(r.canonicalPath, workspaceRoot)));
+    }
+    // A search input can be a directory, a glob or a file with zero hits.
+    if (toolName !== "read" && toolName !== "read_files") return [];
+  }
+  return resourcesForTool(toolName, input, workspaceRoot);
 }
 
 /**
@@ -120,7 +142,12 @@ export function changedPathsFromDetails(details: unknown): string[] {
 
 function mutationApplied(details: unknown): boolean | undefined {
   const mutation = mutationDetailsFromDetails(details);
-  return mutation ? mutation.status.kind === "applied" : undefined;
+  if (mutation) return mutation.status.kind === "applied";
+  // SmartEdit can reject before an inspection ID exists. Pi reports these
+  // as normal tool returns. Honor negative status without trusting any paths.
+  const kind = (details as { status?: { kind?: unknown } } | null)?.status?.kind;
+  if (kind === "rejected" || kind === "failed") return false;
+  return undefined;
 }
 
 const EDIT_MUTATION_TOOLS: ReadonlySet<string> = new Set(["write", "edit", "transfer", "LSP"]);
@@ -145,6 +172,9 @@ function lspApplyResources(
   // changedResources.canonicalPath is authoritative for edit/transfer results when present.
   // LSP applyProposal results carry changedFiles in details.apply.
   if (changedPaths.length > 0) return changedPaths.map((p) => buildFileResource(canonicalResourcePath(p, workspaceRoot)));
+  // An LSP input path identifies the query target, not a write. Only
+  // applied proposals supply authoritative changed paths above.
+  if (toolName === "LSP") return [];
   return resourcesForTool(toolName, input, workspaceRoot);
 }
 
@@ -168,16 +198,24 @@ export function classificationForTool(toolName: string): ContextHygieneMetadata[
 // ── Bash misuse hint footer (oracle design) ──────────────────────────
 //
 // Detection is owned by src/runtime/bash-misuse-hint.ts:
-// detectBashMisuseHint(command, exitCode) => string | null, where a
-// non-null return is already fully formatted as a "\n\n[SmartRead hint] …"
-// footer. This module only routes it through a common finalize so the
-// footer survives guard-trimmed and failure-suggestion early returns.
-// Enabled flag lives on ActivationState.bashMisuseHintsEnabled (resolved
-// once in createActivationState). ?? true only for backward-compat with
+// detectBashMisuseHintWithId(command, exitCode) => { id, text } | null, where
+// `text` is already fully formatted as a "\n\n[SmartRead hint] …" footer and
+// `id` is a stable semantic category id. This module routes the footer
+// through a common finalize so it survives guard-trimmed and
+// failure-suggestion early returns, and dedupes per category per session via
+// ActivationState.hintDedup (reset on session start/shutdown). Enabled flag
+// lives on ActivationState.bashMisuseHintsEnabled (resolved once in
+// createActivationState). ?? true only for backward-compat with
 // test-constructed states lacking the flag.
 
 /** Detector contract owned by src/runtime/bash-misuse-hint.ts (oracle). */
-type BashMisuseHintDetector = (command: string | undefined, exitCode: number | undefined) => string | null;
+type BashMisuseHintDetector = (
+  command: string | undefined,
+  exitCode: number | undefined,
+) => { id: string; text: string } | null;
+
+/** Stable semantic id for the grep low-result advisory (session-deduped). */
+const GREP_LOW_RESULT_HINT_ID = "grep.low-result";
 
 let testDetector: BashMisuseHintDetector | null | undefined;
 
@@ -189,27 +227,39 @@ export function __setBashMisuseHintDetectorForTests(fn: BashMisuseHintDetector |
 function loadBashMisuseHintDetector(): BashMisuseHintDetector | null {
   if (typeof testDetector === "function") return testDetector;
   if (testDetector === null) return null;
-  if (typeof detectBashMisuseHint === "function")
-    return detectBashMisuseHint as unknown as BashMisuseHintDetector;
+  if (typeof detectBashMisuseHintWithId === "function")
+    return detectBashMisuseHintWithId as unknown as BashMisuseHintDetector;
   return null;
 }
 
-const BASH_MISUSE_HINT_MARKER = "[SmartRead hint]";
-
 function hasBashMisuseHint(content: any[]): boolean {
+  // Only the exact dedicated hint footers count as already-hinted; arbitrary
+  // stdout containing the "[SmartRead hint]" substring (e.g. a displayed file)
+  // must NOT suppress the real hint.
   return content.some(
-    (c: any) => c?.type === "text" && typeof c.text === "string" && c.text.includes(BASH_MISUSE_HINT_MARKER),
+    (c: any) => c?.type === "text" && typeof c.text === "string" && isBashMisuseHintFooter(c.text),
   );
+}
+
+/** Persist an emitted hint id into native session entries. Fail-open. */
+function persistHintId(state: ActivationState, hintId: string): void {
+  try {
+    state.hintBudgetPersist?.(hintId);
+  } catch {
+    /* fail-open: persistence must never change tool output */
+  }
 }
 
 function detectBashMisuseHintSafely(
   detector: BashMisuseHintDetector,
   input: Record<string, unknown>,
-): string | null {
+): { id: string; text: string } | null {
   const command = typeof input.command === "string" ? input.command : "";
   const exitCode = typeof input.exitCode === "number" ? input.exitCode : undefined;
   try {
-    return detector(command, exitCode);
+    const hint = detector(command, exitCode);
+    if (!hint || typeof hint.id !== "string" || typeof hint.text !== "string") return null;
+    return hint;
   } catch {
     return null;
   }
@@ -228,7 +278,8 @@ function adoptHintedEvent(s: PipelineState, event: any, content: any[], baseEven
  * Append the bash-misuse hint footer. Additive-only: preserves
  * details/isError, appends one fresh text item at content end, sets
  * outputChanged. No match (non-bash, disabled, no detector, no hint,
- * already present) leaves the event untouched.
+ * already present, category already shown this session) leaves the event
+ * untouched.
  */
 export function appendBashMisuseHint(state: ActivationState, s: PipelineState, baseEvent?: any): void {
   if (s.toolName !== "bash") return;
@@ -245,11 +296,17 @@ export function appendBashMisuseHint(state: ActivationState, s: PipelineState, b
   const hint = detectBashMisuseHintSafely(detector, input);
   if (!hint) return;
 
+  // One per hint category per session: stable id, not rendered text.
+  if (state.hintDedup && !state.hintDedup.shouldShow(hint.id)) return;
+
   // Detector returns the fully formatted "\n\n[SmartRead hint] …" footer;
   // append verbatim as the final content item.
-  content.push({ type: "text", text: hint });
+  content.push({ type: "text", text: hint.text });
   adoptHintedEvent(s, event, content, baseEvent);
   s.outputChanged = true;
+  // Mark the budget only after the hint was actually appended; persist into
+  // native session entries so reload/resume of the same session id keeps it.
+  persistHintId(state, hint.id);
 }
 
 /**
@@ -282,13 +339,19 @@ export interface PipelineState {
 
 // ── Named transforms (executed in order) ─────────────────────────────
 
-function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
-  const event = s.outputEvent;
+function excludesResultResources(s: PipelineState): boolean {
   const lifecycleApplied = mutationApplied(s.details);
   const failedMutation =
-    (lifecycleApplied !== undefined ? !lifecycleApplied : event.isError) &&
+    (lifecycleApplied !== undefined ? !lifecycleApplied : s.outputEvent.isError) &&
     (s.toolName === "write" || s.toolName === "edit" || s.toolName === "transfer" || s.toolName === "graph_mutate");
-  const mutationResources = failedMutation
+  const noAppliedPaths = lifecycleApplied === true && s.changedPaths.length === 0;
+  return Boolean(failedMutation || noAppliedPaths);
+}
+
+function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
+  const event = s.outputEvent;
+  const excluded = excludesResultResources(s);
+  const mutationResources = excluded
     ? []
     : mutationResourcesForTool(s.toolName, s.input, s.changedPaths, s.cwd ?? process.cwd());
   if (mutationResources.length > 0) {
@@ -297,8 +360,8 @@ function recordMutationOrRead(state: ActivationState, s: PipelineState): void {
   }
   const metadata = buildContextHygieneMetadata({
     tool: s.toolName,
-    classification: failedMutation ? "read-context" : classificationForTool(s.toolName),
-    resources: failedMutation ? [] : resourcesForTool(s.toolName, s.input, s.cwd ?? process.cwd()),
+    classification: excluded ? "read-context" : classificationForTool(s.toolName),
+    resources: excluded || event.isError ? [] : contextResourcesForResult(s.toolName, s.input, s.details, s.cwd ?? process.cwd()),
   });
   state.hygieneTracker.record(metadata, { resultId: s.toolCallId });
 }
@@ -310,7 +373,7 @@ function anchorPathsForEdit(s: PipelineState): string[] {
 }
 
 function recordAnchorDeltaStep(state: ActivationState, s: PipelineState): void {
-  if (s.toolName !== "edit" || s.outputEvent.isError || !s.details.anchorDelta) return;
+  if (s.toolName !== "edit" || s.outputEvent.isError || !s.details.anchorDelta || mutationApplied(s.details) === false) return;
   const ad = s.details.anchorDelta as {
     summary: string;
     shifted: number;
@@ -328,7 +391,7 @@ function recordAnchorDeltaStep(state: ActivationState, s: PipelineState): void {
       churnExceeded: totalChanges > 20,
     };
     try {
-      recordAnchorDelta(state.hygieneTracker, event_);
+      recordAnchorDelta(state.hygieneTracker, event_, s.toolCallId);
     } catch {
       // Anchor delta recording is advisory
     }
@@ -617,6 +680,8 @@ export function appendGrepLowResultHint(state: ActivationState, s: PipelineState
   const lineCount = textContent.split("\n").filter((l: string) => l.trim()).length;
   const lowMatches = isNoMatch || (lineCount > 0 && lineCount < 4);
   if (!lowMatches) return;
+  // One per session: repeated low-result grep results repeat the same advice.
+  if (state.hintDedup && !state.hintDedup.shouldShow(GREP_LOW_RESULT_HINT_ID)) return;
   const hint = `\n[hint] Low result count. Broaden or rephrase the pattern, or relax the path/glob scope for more matches.`;
   const content = [...textItems];
   const textIdx = content.findIndex((c: any) => c.type === "text");
@@ -627,6 +692,8 @@ export function appendGrepLowResultHint(state: ActivationState, s: PipelineState
   }
   s.outputEvent = { ...s.outputEvent, content };
   s.outputChanged = true;
+  // Marked only when the hint was actually appended; persisted per session.
+  persistHintId(state, GREP_LOW_RESULT_HINT_ID);
 }
 
 /**
@@ -638,6 +705,7 @@ export async function runDiagnosticsFallbackStep(s: PipelineState): Promise<void
   if (
     (s.toolName !== "write" && s.toolName !== "edit") ||
     s.outputEvent.isError ||
+    mutationApplied(s.details) === false ||
     !s.toolCallId ||
     isDiagnosticsClaimed(s.toolCallId)
   )
@@ -754,6 +822,12 @@ export async function handleToolResult(state: ActivationState, event: any, cwd =
 
   // Hint footer runs last: guard already trimmed above, so footer never truncated.
   appendBashMisuseHint(state, s);
+  // Keep the warning on the new mutation result, not the historical read.
+  // The context hook will mask any stale result without an exact durable notice.
+  if (EDIT_MUTATION_TOOLS.has(s.toolName) || s.toolName === "graph_mutate") {
+    const withInvalidations = appendContextHygieneInvalidationNotices(s.outputEvent, state.hygieneTracker.generateReport());
+    if (withInvalidations !== s.outputEvent) return withInvalidations;
+  }
   return s.outputChanged ? s.outputEvent : undefined;
 }
 

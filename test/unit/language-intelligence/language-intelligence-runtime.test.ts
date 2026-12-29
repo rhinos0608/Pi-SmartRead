@@ -33,7 +33,7 @@ describe("language-intelligence-runtime", () => {
     const proj = mkdtempSync(join(tmpdir(), "pi-proj-"));
     const pkg = join(proj, "pyproject.toml");
     writeFileSync(pkg, "");
-    const bin = join(proj, "node_modules", ".bin", "pyright");
+    const bin = join(proj, "node_modules", ".bin", "pyright-langserver");
     mkdirSync(dirname(bin), { recursive: true });
     writeFileSync(bin, "#!/bin/sh\necho hi");
     const file = join(proj, "sub", "a.py");
@@ -56,7 +56,7 @@ describe("language-intelligence-runtime", () => {
   it("tier 2 works when trusted", () => {
     const proj = mkdtempSync(join(tmpdir(), "pi-proj2-"));
     writeFileSync(join(proj, "pyproject.toml"), "");
-    const bin = join(proj, "node_modules", ".bin", "pyright");
+    const bin = join(proj, "node_modules", ".bin", "pyright-langserver");
     mkdirSync(dirname(bin), { recursive: true });
     writeFileSync(bin, "x");
     // trust root
@@ -75,9 +75,9 @@ describe("language-intelligence-runtime", () => {
   it("tier 3 PATH fallback", () => {
     const file = join(cwd, "a.py");
     writeFileSync(file, "x");
-    const res = resolveLanguageServer(file, cwd, { homedir: home, checkExecutable: (c) => c === "pyright" });
+    const res = resolveLanguageServer(file, cwd, { homedir: home, checkExecutable: (c) => c === "pyright-langserver" });
     expect(res.status).toBe("available");
-    if (res.status === "available") { expect(res.tier).toBe("system"); expect(res.executable).toBe("pyright"); }
+    if (res.status === "available") { expect(res.tier).toBe("system"); expect(res.executable).toBe("pyright-langserver"); }
   });
 
   it("full degradation to ast/text when nothing resolves", () => {
@@ -136,6 +136,9 @@ describe("language-intelligence-runtime", () => {
 
   it("language-id-from-extension round trip", () => {
     expect(detectLanguageId("foo.ts")).toBe("typescript");
+    expect(detectLanguageId("engine/metal/src/engine/loop.inc")).toBe("cpp");
+    expect(detectLanguageId("web/header.inc")).toBeNull();
+    expect(detectLanguageId("generate.cpp")).toBe("cpp");
     expect(detectLanguageId("foo.py")).toBe("python");
     expect(detectLanguageId("foo.rs")).toBe("rust");
     expect(detectLanguageId("foo.json")).toBe("json");

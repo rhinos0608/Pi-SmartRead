@@ -106,7 +106,7 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
             "type": "number",
           },
           "glob": {
-            "description": "File filter, e.g. '*.ts' or 'src/**/*.py'.",
+            "description": "File filter. Text search: relative to path (or cwd); '*.ts' immediate children, '**/*.ts' recursive. Structural search: relative to cwd.",
             "type": "string",
           },
           "graphFilter": {
@@ -161,7 +161,7 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
                   "type": "number",
                 },
                 "glob": {
-                  "description": "File filter, e.g. '*.ts' or 'src/**/*.py'.",
+                  "description": "File filter. Text search: relative to path (or cwd); '*.ts' immediate children, '**/*.ts' recursive. Structural search: relative to cwd.",
                   "type": "string",
                 },
                 "graphFilter": {
@@ -468,7 +468,7 @@ Prefer narrow params. Large unbounded source reads may return a compact AST outl
             "description": "file/directory require path. script requires read-only dependent investigation.",
           },
           "path": {
-            "description": "File/directory or optional script cwd.",
+            "description": "File/directory target; optional script metadata anchor only. Relative host paths resolve from session cwd.",
             "type": "string",
           },
           "script": {
@@ -479,9 +479,11 @@ WHEN NOT:
 - answering a single lookup that one grep, read, or inspect call already covers
 - reading full file prose directly (use plain read; script mode returns a synthesized JSON result, not raw file text)
 
+HOST API: inspect scripts call grep(pattern, opts) and read(path, opts) positionally, not with one argument object. Native codemode instead uses tools.grep({ pattern, ... }) and tools.read({ path, ... }). In inspect grep, glob is relative to opts.path (default session cwd): '*.ts' matches immediate children; '**/*.ts' recurses. grep returns shown[] hits with relFile and line (1-based); read returns contentText.
+
 RETURNS: the script's JSON return value plus a bounded per-call audit log naming each op, its args, the path or resource touched, and its status.
 
-EXAMPLE: { mode: "script", script: "const g = await grep(\\"handleAuth\\", { literal: true }); const r = await read(\\"src/auth.ts\\"); return { hits: g.totalHits, lines: r.totalLines };" }",
+EXAMPLE: {"mode":"script","script":"const g = await grep('submitReport', { path: 'src', glob: '**/*.ts', literal: true, limit: 3 }); if (!g.shown.length) return { hits: [] }; return { hits: await Promise.all(g.shown.slice(0, 3).map(async h => ({ path: h.relFile, line: h.line, source: (await read(h.relFile, { offset: h.line, limit: 8 })).contentText }))) };"}",
             "minLength": 1,
             "type": "string",
           },

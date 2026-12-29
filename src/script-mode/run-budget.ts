@@ -11,6 +11,12 @@
  */
 import type { HostCallLogEntry, RunBudgetOptions } from "./types.js";
 
+/** Retain every admitted call, but bound rejected attempts independently.
+ * Rejected attempts never consume the admitted-call budget; a guest can keep
+ * catching quota errors. Do not let them crowd out completed-call evidence.
+ */
+export const MAX_REJECTED_CALL_LOG_ENTRIES = 100;
+
 export const DEFAULT_BUDGET: Required<RunBudgetOptions> = {
     maxTotalCalls: 50,
     maxLspCalls: 10,
@@ -39,6 +45,8 @@ export class RunBudget {
     private inFlight = 0;
     private totalBytes = 0;
     private readonly log: HostCallLogEntry[] = [];
+    private rejectedLogged = 0;
+    private rejectedOmitted = 0;
     private disposed = false;
 
     constructor(options: RunBudgetOptions = {}, outerSignal?: AbortSignal) {
@@ -125,6 +133,20 @@ export class RunBudget {
 
     record(entry: HostCallLogEntry): void {
         this.log.push(entry);
+    }
+
+    /** Build rejected-attempt metadata only while the separate log cap admits it. */
+    recordRejected(makeEntry: () => HostCallLogEntry): void {
+        if (this.rejectedLogged >= MAX_REJECTED_CALL_LOG_ENTRIES) {
+            this.rejectedOmitted++;
+            return;
+        }
+        this.rejectedLogged++;
+        this.log.push(makeEntry());
+    }
+
+    get omittedRejectedCalls(): number {
+        return this.rejectedOmitted;
     }
 
     get callLog(): readonly HostCallLogEntry[] {

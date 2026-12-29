@@ -72,11 +72,11 @@ describe.skipIf(!REAL_LSP_ENABLED)("RS3 real-server gopls", () => {
     const s = await startRealServer({ command: usable, args: [], root: p.root });
     servers.push(s);
     await s.conn.prepareDocument(p.mainFile);
-    // Over `Add` call in main (0-based line 8): `fmt.Println(Add(40, 2))`.
+    // Over `Add` call in main (0-based line 9): `fmt.Println(Add(40, 2))`.
     const deadline = Date.now() + 30_000;
     let h: unknown = null;
     while (Date.now() < deadline) {
-      const cur = await s.conn.hover(p.mainFile, 8, 13);
+      const cur = await s.conn.hover(p.mainFile, 9, 14);
       if (cur && JSON.stringify(cur).length > 20) { h = cur; break; }
       h = cur;
       await new Promise((r) => setTimeout(r, 1000));

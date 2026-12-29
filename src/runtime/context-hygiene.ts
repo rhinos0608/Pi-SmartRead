@@ -3,8 +3,8 @@
  *
  * When a mutation occurs (graph_mutate receives breakage edges from Smart-Edit),
  * prior read/search results that reference the mutated file are marked stale.
- * The context-application module replaces stale messages with placeholders
- * in the context window.
+ * The context-application module uses mutation-result invalidation notices,
+ * falling back to placeholders when the notice cannot be verified.
  *
  * Adapted from pi-hashline-readmap (MIT, github.com/coctostan/pi-hashline-readmap).
  */
@@ -590,9 +590,10 @@ export interface AnchorHygieneEvent {
 export function recordAnchorDelta(
   tracker: ContextHygieneTracker,
   event: AnchorHygieneEvent,
+  resultId?: string,
 ): void {
   const resource = buildFileResource(event.file);
-  tracker.recordMutation([resource], { resultId: undefined, tool: "anchor-delta" });
+  tracker.recordMutation([resource], { resultId, tool: "anchor-delta" });
 
   if (event.churnExceeded) {
     // Generate report to trigger stale candidate computation.

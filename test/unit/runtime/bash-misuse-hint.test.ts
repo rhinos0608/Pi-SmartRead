@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { detectBashMisuseHint } from "../../../src/runtime/bash-misuse-hint.js";
+import {
+  BASH_HINT_IDS,
+  detectBashMisuseHint,
+  detectBashMisuseHintWithId,
+  isBashMisuseHintFooter,
+} from "../../../src/runtime/bash-misuse-hint.js";
 
 describe("detectBashMisuseHint", () => {
   it("flags grep family with safe literal", () => {
@@ -161,5 +166,122 @@ describe("detectBashMisuseHint", () => {
     const hint = detectBashMisuseHint("rg foo")!;
     expect(hint.startsWith("\n\n[SmartRead hint]")).toBe(true);
     expect(hint).not.toContain("rg foo");
+  });
+
+  it("carries stable semantic ids independent of rendered text", () => {
+    const a = detectBashMisuseHintWithId("rg foo src")!;
+    const b = detectBashMisuseHintWithId("grep -rn bar docs")!;
+    expect(a.id).toBe(BASH_HINT_IDS.grepSearch);
+    expect(b.id).toBe(BASH_HINT_IDS.grepSearch);
+    expect(a.text).not.toBe(b.text); // parameterized text still dedupes by id
+    expect(detectBashMisuseHintWithId("cat src/a.ts")!.id).toBe(BASH_HINT_IDS.fileRead);
+    expect(detectBashMisuseHintWithId("sed -n '1,5p' src/a.ts")!.id).toBe(BASH_HINT_IDS.linePrintSed);
+    expect(detectBashMisuseHintWithId("awk '{print}' src/a.ts")!.id).toBe(BASH_HINT_IDS.linePrintAwk);
+    expect(detectBashMisuseHintWithId("find src -name '*.ts'")!.id).toBe(BASH_HINT_IDS.fileFind);
+    expect(detectBashMisuseHintWithId("ls -R src")!.id).toBe(BASH_HINT_IDS.dirScan);
+    expect(detectBashMisuseHintWithId("rg 'function myHandler'")!.id).toBe(BASH_HINT_IDS.semanticSymbol);
+    expect(detectBashMisuseHintWithId("rg -l foo src | xargs grep -n bar | xargs sed -n '1,10p'")!.id).toBe(BASH_HINT_IDS.scriptChase);
+    expect(detectBashMisuseHintWithId("git status")).toBeNull();
+  });
+
+  it("treats piped readers as output filtering, not file reads", () => {
+    expect(detectBashMisuseHint("git diff HEAD | tail -20")).toBeNull();
+    expect(detectBashMisuseHint("npm run build 2>&1 | head -40")).toBeNull();
+    expect(detectBashMisuseHint("git diff HEAD | sed -n '1,20p'")).toBeNull();
+    expect(detectBashMisuseHint("git diff HEAD | awk '/foo/{print}'")).toBeNull();
+  });
+
+  it("treats searches over command output as output filtering", () => {
+    expect(detectBashMisuseHint("gh run view 123 --log-failed 2>&1 | grep -i error | head -40")).toBeNull();
+    expect(detectBashMisuseHint("git diff HEAD | grep -n foo")).toBeNull();
+    expect(detectBashMisuseHint("node probe.mjs | grep error")).toBeNull();
+    expect(detectBashMisuseHint("docker logs app 2>&1 | grep ERROR | tail -20")).toBeNull();
+    // Direct file content access still hints (the cat segment leads).
+    expect(detectBashMisuseHint("cat src/a.ts | grep foo")).toContain("read({ path:");
+    expect(detectBashMisuseHint("git grep foo | grep bar")).toContain("grep(");
+  });
+
+  it("does not flag python -c file writes as scans", () => {
+    expect(detectBashMisuseHint("python3 -c \"open('out.txt','w').write('x')\"")).toBeNull();
+    expect(detectBashMisuseHint("python3 -c \"f=open('a','r'); print(f.read())\"")).toContain("python -c file scans");
+    // write_text is an edit, not a scan.
+    expect(
+      detectBashMisuseHint(
+        "python3 -c 'from pathlib import Path; p=Path(\"src/config.ts\"); p.write_text(p.read_text().replace(\"a\",\"b\"))'",
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("conservative output-filtering and discovery tightening", () => {
+  it("suppresses process/table filtering (ps, ls piped to search)", () => {
+    expect(detectBashMisuseHint("ps aux | grep node")).toBeNull();
+    expect(detectBashMisuseHint("ls -l | grep package")).toBeNull();
+  });
+
+  it("suppresses log/tail streaming reads but keeps repo file reads", () => {
+    expect(detectBashMisuseHint("cat /tmp/build.log | grep ERROR")).toBeNull();
+    expect(detectBashMisuseHint("cat build.log")).toBeNull();
+    expect(detectBashMisuseHint("tail -f /tmp/build.log")).toBeNull();
+    expect(detectBashMisuseHint("tail -f app.log")).toBeNull();
+    // Repo content and non-log targets still hint.
+    expect(detectBashMisuseHint("cat src/config.ts")).toContain("read({ path:");
+    expect(detectBashMisuseHint("cat package.json | grep version")).toContain("read({ path:");
+    expect(detectBashMisuseHint("tail -n 40 log.txt")).toContain("read({ path:");
+  });
+
+  it("ls -r is reverse sort, not recursion", () => {
+    expect(detectBashMisuseHint("ls -r src")).toBeNull();
+    expect(detectBashMisuseHintWithId("ls -R src")!.id).toBe(BASH_HINT_IDS.dirScan);
+  });
+
+  it("find -delete is a mutation, not discovery", () => {
+    expect(detectBashMisuseHint("find src -type f -delete")).toBeNull();
+    expect(detectBashMisuseHintWithId("find src -name '*.ts'")!.id).toBe(BASH_HINT_IDS.fileFind);
+  });
+
+  it("awk accumulation is not line printing", () => {
+    expect(detectBashMisuseHint("awk '{sum += $1} END {print sum}' stats.txt")).toBeNull();
+    expect(detectBashMisuseHint("awk '{print $1}' src/a.ts")).toContain("read({ path:");
+    expect(detectBashMisuseHint("awk 'END{print NR}' src/big.ts")).toContain("read({ path:");
+  });
+
+  it("sed -n substitution is not line printing", () => {
+    expect(detectBashMisuseHint("sed -n 's/foo/bar/p' src/index.ts")).toBeNull();
+    expect(detectBashMisuseHint("sed -n '20,50p' src/index.ts")).toContain("read({ path:");
+  });
+
+  it("fd is file discovery", () => {
+    expect(detectBashMisuseHintWithId("fd -e ts src")!.id).toBe(BASH_HINT_IDS.fileFind);
+    expect(detectBashMisuseHint("fd -e ts src")).toContain("find({ pattern:");
+    expect(detectBashMisuseHint("fd")).toBeNull();
+  });
+});
+
+describe("isBashMisuseHintFooter", () => {
+  it("accepts every emitted category footer (exhaustive over ids)", () => {
+    const cases: Array<[string, string]> = [
+      ["rg foo", BASH_HINT_IDS.grepSearch],
+      ["rg 'function myHandler'", BASH_HINT_IDS.semanticSymbol],
+      ["cat src/a.ts", BASH_HINT_IDS.fileRead],
+      ["sed -n '1,50p' src/a.ts", BASH_HINT_IDS.linePrintSed],
+      ["awk '{print $1}' src/a.ts", BASH_HINT_IDS.linePrintAwk],
+      ["find src -name '*.ts'", BASH_HINT_IDS.fileFind],
+      ["ls -R src", BASH_HINT_IDS.dirScan],
+      ["tree src", BASH_HINT_IDS.dirScan],
+      ["rg -l foo src | xargs grep -n bar | xargs sed -n '1,10p'", BASH_HINT_IDS.scriptChase],
+      ["python3 -c \"import pathlib; print(open('a').read())\"", BASH_HINT_IDS.pythonScan],
+    ];
+    for (const [command, id] of cases) {
+      const hint = detectBashMisuseHintWithId(command)!;
+      expect(hint.id).toBe(id);
+      expect(isBashMisuseHintFooter(hint.text)).toBe(true);
+    }
+  });
+
+  it("rejects arbitrary stdout that merely contains the marker", () => {
+    expect(isBashMisuseHintFooter("output containing [SmartRead hint] somewhere")).toBe(false);
+    expect(isBashMisuseHintFooter("\n\n[SmartRead hint] arbitrary text")).toBe(false);
+    expect(isBashMisuseHintFooter("")).toBe(false);
   });
 });

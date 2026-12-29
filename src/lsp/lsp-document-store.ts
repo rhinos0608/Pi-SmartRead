@@ -64,6 +64,8 @@ export interface DocumentState {
 
   /** True if the last submission attempt failed, was aborted, or was interrupted. */
   uncertain: boolean;
+  /** Minimum wire version for a reopen after an uncertain submission. */
+  recoveryVersion?: number;
 
   /** The currently SUBMITTED text (confirmed by local writable callback). */
   submittedContent: string | null;
@@ -388,7 +390,7 @@ export class LspDocumentStore {
     };
 
     if (!s.open) {
-      const plannedVersion = s.submittedVersion > 0 ? s.submittedVersion + 1 : 1;
+      const plannedVersion = Math.max(s.recoveryVersion ?? 1, s.submittedVersion + 1);
       return {
         action: "didOpen",
         canonicalPath: s.canonicalPath,
@@ -522,6 +524,34 @@ export class LspDocumentStore {
   markClosed(filePath: string): { uri: string } | null {
     const s = this.states.get(this.keyOf(filePath));
     if (!s || !s.open) return null;
+    if (s.uncertain) {
+      s.recoveryVersion = Math.max(s.recoveryVersion ?? 1, s.submittedVersion + 1) + 1;
+    } else if (s.recoveryVersion !== undefined) {
+      s.recoveryVersion = s.submittedVersion + 1;
+    }
+    this.resetClosedState(s);
+    return { uri: s.uri };
+  }
+
+  /** Reset uncertain state only after the caller confirms a didClose submission. */
+  resetAfterConfirmedClose(
+    filePath: string,
+    expectedStateId: string,
+    expectedMutationGeneration: number,
+  ): { uri: string } | null {
+    const s = this.states.get(this.keyOf(filePath));
+    if (
+      !s || !s.uncertain || s.stateId !== expectedStateId ||
+      s.mutationGeneration !== expectedMutationGeneration
+    ) return null;
+    // The failed frame may already be on the wire. Skip its version too,
+    // including when a recovery didOpen itself failed before committing.
+    s.recoveryVersion = Math.max(s.recoveryVersion ?? 1, s.submittedVersion + 1) + 1;
+    this.resetClosedState(s);
+    return { uri: s.uri };
+  }
+
+  private resetClosedState(s: DocumentState): void {
     s.open = false;
     s.uncertain = false;
     s.submittedReceipt = null;
@@ -532,7 +562,6 @@ export class LspDocumentStore {
     s.stateId = randomUUID();
     s.diagnosticReceipt = null;
     s.resultId = null;
-    return { uri: s.uri };
   }
 
   /** Invalidate all documents across this store (e.g. connection closed or replaced). */

@@ -251,6 +251,24 @@ async function guarded(
 ): Promise<HostCallResult> {
     const { budget } = ctx;
     const t0 = Date.now();
+    const logRejected = (): void => {
+        budget.recordRejected(() => ({
+            op,
+            argsSummary: summarizeArgs(rawArgs),
+            canonicalPathOrResourceId: canonicalHint(ctx, pathHint),
+            status: "quota-exceeded",
+            elapsedMs: Date.now() - t0,
+        }));
+    };
+    if (!budget.tryEnter()) {
+        logRejected();
+        throw new HostBudgetExceeded(`${op}: max concurrent host operations exceeded`);
+    }
+    if (!budget.tryAdmit(op)) {
+        budget.releaseSlot();
+        logRejected();
+        throw new HostBudgetExceeded(`${op}: host-call budget exceeded`);
+    }
     const argsSummary = summarizeArgs(rawArgs);
     const canonicalPathOrResourceId = canonicalHint(ctx, pathHint);
     const done = (status: HostCallLogEntry["status"]): void => {
@@ -263,15 +281,6 @@ async function guarded(
         recorded = true;
         done(status);
     };
-    if (!budget.tryEnter()) {
-        done("quota-exceeded");
-        throw new HostBudgetExceeded(`${op}: max concurrent host operations exceeded`);
-    }
-    if (!budget.tryAdmit(op)) {
-        budget.releaseSlot();
-        done("quota-exceeded");
-        throw new HostBudgetExceeded(`${op}: host-call budget exceeded`);
-    }
     try {
         const { value, evidence } = await fn(budget.signal);
         let bytes = 0;

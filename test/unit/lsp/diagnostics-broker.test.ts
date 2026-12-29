@@ -65,6 +65,20 @@ describe("LspDiagnosticsBroker", () => {
     expect(r.resultId).toBe("r1");
   });
 
+  it("propagates ContentModified and cancellation through document pulls", async () => {
+    const contentModified = Object.assign(new Error("content changed"), { code: -32801 });
+    const request = vi.fn()
+      .mockRejectedValueOnce(contentModified)
+      .mockResolvedValueOnce({ kind: "full", items: [] });
+    const b = brokerWith({ caps: { diagnosticProvider: true }, requestImpl: request });
+    const controller = new AbortController();
+
+    await expect(b.pullDocument("file:///tmp/retry.ts", { signal: controller.signal })).rejects.toBe(contentModified);
+    controller.abort();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]?.[2]).toMatchObject({ signal: controller.signal });
+  });
+
   it("pull unsupported stays unconfirmed (never confirmed-clean)", async () => {
     const request = vi.fn(async () => ({ items: [] }));
     const b = brokerWith({ caps: {}, requestImpl: request });

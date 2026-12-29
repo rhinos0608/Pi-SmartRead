@@ -1,9 +1,11 @@
+import { registerTopLevelGrepLineage } from "./search/grep-top-level-lineage.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ensureHashlineReady } from "./utils.js";
 import "./mcp-registry.js"; // registers skill, graph_mutate, git_notes with ToolRegistry
 import {
   bindEvidenceResolverSync,
   createActivationState,
+  registerAdvisorySessionReset,
   registerShutdownHandler,
   startFileWatcher,
 } from "./extension-lifecycle.js";
@@ -81,6 +83,9 @@ export default async function (pi: ExtensionAPI) {
   // Language servers are long-lived; stop them on session_shutdown.
   registerShutdownHandler(pi, state);
 
+  // Advisory hint dedup is session-scoped: reset on session start/shutdown.
+  registerAdvisorySessionReset(pi, state);
+
   // ── Event hooks (ordered result pipeline) ────────────────────────
 
   // 1. tool_call: feed doom-loop detector (returns undefined).
@@ -102,7 +107,10 @@ export default async function (pi: ExtensionAPI) {
   registerInspectTool(state);
 
   // 2.5 Grep: unconditionally replace the eager MCP fallback.
-  registerGrepTool(state);
+  const grepCompactSetting = process.env.PI_SMARTREAD_GREP_COMPACT_CONTEXT_V1;
+  // Default on only for a known setting; explicit 0 or unrecognized values opt out.
+  const grepCompactGate = grepCompactSetting === undefined || grepCompactSetting === "1" ? registerTopLevelGrepLineage(pi) : undefined;
+  registerGrepTool(state, grepCompactGate);
   registerLspTool(state, state.affordanceSelectors);
 
   // 3. Core tools: the loop iterates all tools from ToolRegistry.getAll().

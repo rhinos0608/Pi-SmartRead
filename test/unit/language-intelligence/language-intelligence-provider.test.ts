@@ -113,6 +113,10 @@ describe("language-intelligence-provider", () => {
         expect(p.status).toBe("confirmed");
         expect(p.diagnostics.length).toBe(1);
         expect(mockExecutor).toHaveBeenCalledTimes(1);
+        expect(mockExecutor).toHaveBeenCalledWith(
+            expect.objectContaining({ operation: "diagnostics", path: canonical, workspace: dir }),
+            { cwd: dir },
+        );
 
         client.dispose();
         provider.dispose();

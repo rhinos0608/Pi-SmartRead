@@ -36,7 +36,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LspWorkspaceEdit } from "@rhinos0608/pi-workspace-protocol";
-import { cachedManager, managerCache } from "./lsp-manager.js";
+import { managerCache } from "./lsp-manager.js";
 import {
   detectLanguageFromExtension,
   detectProjectLanguages,
@@ -71,7 +71,6 @@ import { LSP_TIMEOUT_MS_DEFAULT } from "@rhinos0608/pi-workspace-protocol";
 import {
   executeLspOperation,
   type ExecutorDeps,
-  type ExecutorManager,
 } from "./lsp-executor.js";
 import type {
   StrictEnvelope,
@@ -132,12 +131,8 @@ const PROPOSAL_TIMEOUT_MS = LSP_TIMEOUT_MS_DEFAULT;
 // capability gating, transport, and normalization; the bridge only maps.
 
 function executorDeps(signal?: AbortSignal): ExecutorDeps {
-  const deps: ExecutorDeps = {
-    getManager: (root: string): ExecutorManager =>
-      cachedManager(root) as unknown as ExecutorManager,
-  };
-  if (signal) deps.signal = signal;
-  return deps;
+  // Use the production executor's leased acquisition and release path.
+  return signal ? { signal } : {};
 }
 
 async function runStrict(
